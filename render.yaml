@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: polymarket-signal
+    runtime: python
+    plan: free
+    healthCheckPath: /health
+    buildCommand: 'pip install -r requirements.txt && (pip install -r requirements-live.txt -c requirements.txt || pip install -r requirements-live.txt || echo LIVE_SDK_NOT_INSTALLED)'
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
