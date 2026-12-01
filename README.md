@@ -23,3 +23,7 @@ Pyth Hermes теж став платним/з ключем (401), тому за 
 Поки PolyBolt не працює, бот бере ціни зі спотового фіду Coinbase (BTC, ETH, SOL, XRP, DOGE). BNB і HYPE без ключів ціни не мають.
 Це НЕ та сама ціна, що на Polymarket. «Price to beat» бот і далі бере в самого Polymarket.
 Вимкнути: COINBASE_FALLBACK=false. Стан: /health -> feed_source.
+
+## BASIS_FIX (коли ціна береться не з PolyBolt)
+Open беремо з Polymarket, а поточну ціну Coinbase множимо на (open Polymarket / власна середня Coinbase на старті вікна),
+щоб «bps від open» був порівнянний з тим, як рахує Polymarket. Вимкнути: BASIS_FIX=false. Діагностика: /api/open_debug.

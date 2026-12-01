@@ -428,6 +428,10 @@ FLOW_MIN_USD = float(os.getenv("FLOW_MIN_USD", "200"))
 FLOW_MIN_SHARE = float(os.getenv("FLOW_MIN_SHARE", "0.40"))
 
 CB_FALLBACK = os.getenv("COINBASE_FALLBACK", "true").strip().lower() == "true"
+# While a fallback price feed (Coinbase) is used, its price sits a few bps away from Polymarket's Chainlink price. With BASIS_FIX the
+# Polymarket open is used as the price to beat and our live price is scaled by (Polymarket open / our own mean at the window start),
+# so "bps from open" stays comparable to what Polymarket will settle on.
+BASIS_FIX = os.getenv("BASIS_FIX", "true").strip().lower() == "true"
 _REF_REV = {v: k for k, v in REF_PRODUCTS.items()}
 ref_hist: Dict[str, deque] = {s_: deque(maxlen=3000) for s_ in SYMBOLS}      # (unix_ts, price), one tick per 0.5 s per coin
 ref_diag = {"connected": False, "msgs": 0, "last_msg": 0.0, "error": None, "reconnects": 0}
@@ -3023,7 +3027,11 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
             pick = (tw_, "twap60", True, since >= OPEN_TWAP_SETTLE_SEC)
         elif ws.source != "twap60" and since >= OPEN_TWAP_WAIT:
             est_ = ws.open_est or local_twap(symbol, start_unix)
-            if est_:
+            if BASIS_FIX and est_ and ws.open_api is not None and not polybolt_healthy():
+                ws.open_est = est_
+                pick = (ws.open_api, "polymarket", True,
+                        since >= OPEN_SETTLE_SEC and since - (ws.open_changed_at or 0.0) >= OPEN_STABLE_SEC)
+            elif est_:
                 pick = (est_, "twap≈", False, True)
             elif ws.open_api is not None:
                 pick = (ws.open_api, "polymarket", True,
@@ -3043,6 +3051,10 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
     if seconds_passed >= tf.seconds:
         return True        # window just ended; the next tick will open the new one
     price = live_chainlink.get(symbol, price)
+    if BASIS_FIX and ws.source == "polymarket" and ws.open_est and ws.open_api and not polybolt_healthy():
+        basis_ = ws.open_api / ws.open_est
+        if 0.995 < basis_ < 1.005:                 # sanity: a real basis is a few bps, anything bigger is bad data
+            price = price * basis_
 
     # update live
     ws.prices.append(price)
