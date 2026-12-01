@@ -18,7 +18,8 @@ Polymarket закрив старий публічний стрім цін (RTDS)
 - Environment: POLYMARKET_API_KEY, POLYMARKET_API_SECRET, POLYMARKET_API_PASSPHRASE (див. .env.example)
 - Перевірка: відкрий /health -> "feed_ok": true і "polybolt": {"authed": true}
 
-## Pyth (без ключів)
-Поки PolyBolt не працює (немає/невірні ключі), бот бере ціни з публічного Pyth Hermes. Це інший оракл, ніж Chainlink,
-тому ціна може трохи відрізнятись від Polymarket. «Price to beat» бот і далі бере в самого Polymarket.
-Вимкнути: PYTH_FALLBACK=false. Стан: /health -> "pyth". Коли PolyBolt оживає, Pyth сам вимикається.
+## Запасне джерело без ключів: Coinbase
+Pyth Hermes теж став платним/з ключем (401), тому за замовчуванням вимкнений (PYTH_FALLBACK=true щоб увімкнути).
+Поки PolyBolt не працює, бот бере ціни зі спотового фіду Coinbase (BTC, ETH, SOL, XRP, DOGE). BNB і HYPE без ключів ціни не мають.
+Це НЕ та сама ціна, що на Polymarket. «Price to beat» бот і далі бере в самого Polymarket.
+Вимкнути: COINBASE_FALLBACK=false. Стан: /health -> feed_source.

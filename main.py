@@ -427,6 +427,7 @@ FLOW_WINDOW_SEC = int(os.getenv("FLOW_WINDOW_SEC", "90"))
 FLOW_MIN_USD = float(os.getenv("FLOW_MIN_USD", "200"))
 FLOW_MIN_SHARE = float(os.getenv("FLOW_MIN_SHARE", "0.40"))
 
+CB_FALLBACK = os.getenv("COINBASE_FALLBACK", "true").strip().lower() == "true"
 _REF_REV = {v: k for k, v in REF_PRODUCTS.items()}
 ref_hist: Dict[str, deque] = {s_: deque(maxlen=3000) for s_ in SYMBOLS}      # (unix_ts, price), one tick per 0.5 s per coin
 ref_diag = {"connected": False, "msgs": 0, "last_msg": 0.0, "error": None, "reconnects": 0}
@@ -448,6 +449,14 @@ def ref_handle(raw) -> bool:
     now = time.time()
     ref_diag["msgs"] += 1
     ref_diag["last_msg"] = now
+    if CB_FALLBACK and not polybolt_healthy():
+        # fallback price source (Coinbase spot) while PolyBolt is down; NOT identical to Polymarket's Chainlink price
+        live_chainlink[sym] = px
+        live_chainlink_ts[sym] = time.monotonic()
+        h_ = cl_hist.setdefault(sym, deque(maxlen=2400))
+        if not h_ or now >= h_[-1][0] + 0.3:
+            h_.append((now, px))
+        ref_diag["fallback_last"] = now
     if now - _ref_last_store.get(sym, 0.0) >= 0.5:
         _ref_last_store[sym] = now
         ref_hist[sym].append((now, px))
@@ -2668,7 +2677,7 @@ def twap_last(symbol: str, max_age: float = 6.0) -> Optional[float]:
 # ====================== Pyth (Hermes) fallback feed ======================
 # Used ONLY while PolyBolt is not delivering (no / invalid API keys). Free and public, but it is a different oracle than the
 # Chainlink prices Polymarket settles on, so numbers can differ slightly. The "price to beat" still comes from Polymarket itself.
-PYTH_ON = os.getenv("PYTH_FALLBACK", "true").strip().lower() == "true"
+PYTH_ON = os.getenv("PYTH_FALLBACK", "false").strip().lower() == "true"
 PYTH_WS = os.getenv("PYTH_WS_URL", "wss://hermes.pyth.network/ws")
 PYTH_REST = os.getenv("PYTH_REST_URL", "https://hermes.pyth.network")
 PYTH_IDS_DEFAULT = {   # fallback ids, used only if the lookup by name fails
@@ -3329,7 +3338,8 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
-                         "pyth": pyth_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"])), "feed_problem": (None if polybolt_healthy() else feed_problem()),
+                         "pyth": pyth_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
+                         "feed_source": ("polybolt" if polybolt_healthy() else ("pyth" if pyth_diag["active"] else ("coinbase" if time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15 else "none"))), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
                          "polybolt": {**{k: (round(time.time() - v, 1) if k == "last" and v else v) for k, v in pb_diag.items()},
