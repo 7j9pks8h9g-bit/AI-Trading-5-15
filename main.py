@@ -2664,6 +2664,116 @@ def twap_last(symbol: str, max_age: float = 6.0) -> Optional[float]:
     return None
 
 
+
+# ====================== Pyth (Hermes) fallback feed ======================
+# Used ONLY while PolyBolt is not delivering (no / invalid API keys). Free and public, but it is a different oracle than the
+# Chainlink prices Polymarket settles on, so numbers can differ slightly. The "price to beat" still comes from Polymarket itself.
+PYTH_ON = os.getenv("PYTH_FALLBACK", "true").strip().lower() == "true"
+PYTH_WS = os.getenv("PYTH_WS_URL", "wss://hermes.pyth.network/ws")
+PYTH_REST = os.getenv("PYTH_REST_URL", "https://hermes.pyth.network")
+PYTH_IDS_DEFAULT = {   # fallback ids, used only if the lookup by name fails
+    "BTCUSDT": "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
+    "ETHUSDT": "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
+    "SOLUSDT": "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
+    "XRPUSDT": "ec5d399846a9209f3fe5881d70aae9268c94339ff9817e8d18ff19fa05eea1c8",
+    "DOGEUSDT": "dcef50dd0a4cd2dcc17e45df1676dcb336a11a61c69df7a0299b0150c672d25c",
+    "BNBUSDT": "2f95862b045670cd22bee3114c39763a4a08beeb663b145d283c31d7d1101c4f",
+}
+pyth_diag = {"on": PYTH_ON, "connected": False, "msgs": 0, "last": 0.0, "error": None, "coins": [], "active": False}
+
+
+async def pyth_resolve_ids() -> Dict[str, str]:
+    """Look the feed ids up by name (Crypto.BTC/USD ...) so a wrong hard-coded id cannot break a coin."""
+    ids = {k: v for k, v in PYTH_IDS_DEFAULT.items() if k in SYMBOLS}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as c:
+            for usdt_ in SYMBOLS:
+                coin = usdt_.replace("USDT", "")
+                r = await c.get(PYTH_REST + "/v2/price_feeds", params={"query": coin, "asset_type": "crypto"})
+                if r.status_code != 200:
+                    continue
+                for f in r.json():
+                    a = f.get("attributes") or {}
+                    if a.get("base") == coin and a.get("quote_currency") == "USD" and not a.get("schedule", "").startswith("X"):
+                        ids[usdt_] = str(f.get("id")).lower().replace("0x", "")
+                        break
+    except Exception as e:
+        logger.warning(f"Pyth id lookup failed, using built-in ids: {e!r}")
+    return ids
+
+
+def pyth_handle(msg: dict, id_to_sym: Dict[str, str]) -> None:
+    if msg.get("type") != "price_update":
+        return
+    pf = msg.get("price_feed") or {}
+    usdt_ = id_to_sym.get(str(pf.get("id") or "").lower().replace("0x", ""))
+    p = pf.get("price") or {}
+    if not usdt_ or not p:
+        return
+    try:
+        v = int(p["price"]) * (10 ** int(p["expo"]))
+        t = float(p.get("publish_time") or time.time())
+    except Exception:
+        return
+    if v <= 0 or time.time() - t > 10:
+        return                                   # a stale Pyth value must not look fresh
+    live_chainlink[usdt_] = v
+    live_chainlink_ts[usdt_] = time.monotonic() - max(0.0, time.time() - t)
+    h_ = cl_hist.setdefault(usdt_, deque(maxlen=2400))
+    if not h_ or t >= h_[-1][0] + 0.3:
+        h_.append((t, v))
+    pyth_diag["msgs"] += 1
+    pyth_diag["last"] = time.time()
+
+
+async def pyth_session():
+    ids = await pyth_resolve_ids()
+    id_to_sym = {v: k for k, v in ids.items()}
+    pyth_diag["coins"] = sorted(k.replace("USDT", "") for k in ids)
+    if not ids:
+        raise RuntimeError("no Pyth feed ids")
+    async with websockets.connect(PYTH_WS, open_timeout=10, close_timeout=5) as ws:
+        pyth_diag["connected"] = True
+        await ws.send(json.dumps({"type": "subscribe", "ids": list(ids.values())}))
+        logger.info(f"Pyth fallback subscribed: {pyth_diag['coins']}")
+        last = time.monotonic()
+        while True:
+            if polybolt_healthy():
+                return                           # PolyBolt works: Pyth is not needed
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+            except asyncio.TimeoutError:
+                if time.monotonic() - last > 20:
+                    raise RuntimeError("Pyth silent for 20s")
+                continue
+            last = time.monotonic()
+            try:
+                pyth_handle(json.loads(raw), id_to_sym)
+            except Exception as e:
+                logger.debug(f"pyth parse: {e}")
+            pyth_diag["active"] = True
+
+
+async def pyth_loop():
+    delay = 2.0
+    while True:
+        if polybolt_healthy() or not PYTH_ON:
+            pyth_diag["active"] = pyth_diag["connected"] = False
+            await asyncio.sleep(3)
+            continue
+        try:
+            await pyth_session()
+            delay = 2.0
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            pyth_diag["error"] = repr(e)[:150]
+            logger.warning(f"Pyth reconnect in {delay:.0f}s: {pyth_diag['error']}")
+            delay = min(delay * 2, 30.0)
+        pyth_diag["connected"] = pyth_diag["active"] = False
+        await asyncio.sleep(delay)
+
+
 async def rtds_session():
     """One websocket session. Raises (-> reconnect) when the connection is dead OR silently stopped sending prices."""
     async with websockets.connect(RTDS_URL, ping_interval=None, close_timeout=5, open_timeout=10) as ws:
@@ -3219,7 +3329,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
-                         "feed_ok": polybolt_healthy(), "feed_problem": (None if polybolt_healthy() else feed_problem()),
+                         "pyth": pyth_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"])), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
                          "polybolt": {**{k: (round(time.time() - v, 1) if k == "last" and v else v) for k, v in pb_diag.items()},
@@ -3913,7 +4023,7 @@ async def dashboard(request):
 
 async def on_startup():
     # PolyBolt is the main price feed; the legacy RTDS feed runs only as a fallback while PolyBolt is not delivering.
-    spawn(supervise("rtds_fallback", rtds_loop))
+    spawn(supervise("pyth_fallback", pyth_loop))
     if QUOTES_ON:
         spawn(supervise("quotes", quotes_loop))
     if POLYBOLT_ON:

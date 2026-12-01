@@ -17,3 +17,8 @@ Polymarket закрив старий публічний стрім цін (RTDS)
 - Start: uvicorn main:app --host 0.0.0.0 --port $PORT
 - Environment: POLYMARKET_API_KEY, POLYMARKET_API_SECRET, POLYMARKET_API_PASSPHRASE (див. .env.example)
 - Перевірка: відкрий /health -> "feed_ok": true і "polybolt": {"authed": true}
+
+## Pyth (без ключів)
+Поки PolyBolt не працює (немає/невірні ключі), бот бере ціни з публічного Pyth Hermes. Це інший оракл, ніж Chainlink,
+тому ціна може трохи відрізнятись від Polymarket. «Price to beat» бот і далі бере в самого Polymarket.
+Вимкнути: PYTH_FALLBACK=false. Стан: /health -> "pyth". Коли PolyBolt оживає, Pyth сам вимикається.
