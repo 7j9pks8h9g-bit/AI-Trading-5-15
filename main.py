@@ -2139,7 +2139,8 @@ async def api_ticks(request):
 SIGNAL_CFG_FILE = os.getenv("SIGNAL_CFG_FILE", "signal_cfg.json")
 sig_cfg = {"min_mkt": int(os.getenv("SIGNAL_MIN_MKT", "70")),      # cents; 0 = no lower limit
            "max_mkt": int(os.getenv("SIGNAL_MAX_MKT", "99")),      # cents; 0 = no upper limit
-           "value_only": False,                                    # show ONLY "market is wrong" signals
+           "value_only": False,                                    # (retired) normal signals are never hidden any more
+           "value_on": True,                                       # also produce "market is wrong" signals next to the normal ones
            "v_max_ask": 15,                                        # cents: the side must cost at most this
            "v_min_edge": 30}                                       # percentage points: model probability - price - fee
 
@@ -2159,8 +2160,8 @@ def sig_cfg_load():
         for k in ("min_mkt", "max_mkt"):
             if d.get(k) is not None:
                 sig_cfg[k] = max(0, min(99, int(float(d[k]))))
-        if d.get("value_only") is not None:
-            sig_cfg["value_only"] = bool(d["value_only"])
+        if d.get("value_on") is not None:
+            sig_cfg["value_on"] = bool(d["value_on"])
         if d.get("v_max_ask") is not None:
             sig_cfg["v_max_ask"] = max(1, min(50, int(float(d["v_max_ask"]))))
         if d.get("v_min_edge") is not None:
@@ -2295,8 +2296,8 @@ async def api_signal_cfg(request):
                     sig_cfg[k] = max(0, min(99, int(float(b[k]))))
             if sig_cfg["max_mkt"] and sig_cfg["min_mkt"] > sig_cfg["max_mkt"]:
                 sig_cfg["min_mkt"] = sig_cfg["max_mkt"]
-            if b.get("value_only") is not None:
-                sig_cfg["value_only"] = bool(b["value_only"])
+            if b.get("value_on") is not None:
+                sig_cfg["value_on"] = bool(b["value_on"])
             if b.get("v_max_ask") is not None:
                 sig_cfg["v_max_ask"] = max(1, min(50, int(float(b["v_max_ask"]))))
             if b.get("v_min_edge") is not None:
@@ -3091,10 +3092,8 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
     ws.series.append((round((now_utc - ws.window_start).total_seconds(), 1), price))
     ws.last_update = now_utc
 
-    if VALUE_ON:
+    if VALUE_ON and sig_cfg.get("value_on", True):
         await value_scan(client, symbol, ws, price, seconds_passed, start_unix, window_start, now_utc, tf)
-    if sig_cfg.get("value_only"):
-        return True            # "only market-is-wrong signals" mode: the normal signals are not produced at all
     if ws.signal_sent:
         return True
     signal, mode = None, "confirm"
@@ -3603,8 +3602,8 @@ function render(d,sx){
   }
   const vb=E("vonly",sx),va=E("vask",sx),ve=E("vedge",sx);
   if(vb&&d.sig_cfg){
-    vb.textContent="💎 Тільки «ринок помиляється»: "+(d.sig_cfg.value_only?"УВІМК":"ВИМК");
-    vb.className="pbtn"+(d.sig_cfg.value_only?" on":"");
+    vb.textContent="💎 «Ринок помиляється» разом з основними: "+(d.sig_cfg.value_on!==false?"УВІМК":"ВИМК");
+    vb.className="pbtn"+(d.sig_cfg.value_on!==false?" on":"");
     if(va&&document.activeElement!==va)va.value=d.sig_cfg.v_max_ask;
     if(ve&&document.activeElement!==ve)ve.value=d.sig_cfg.v_min_edge;
   }
@@ -3627,7 +3626,7 @@ function render(d,sx){
     const m=d.markets[n];
     if(!m)continue;
     if(m.status==="waiting"){body+=`<div class="mrow"><div>${n}</div><div>—</div><div>—</div><div class="bs bw">…</div></div>`;continue}
-    let sh=(d.sig_cfg&&d.sig_cfg.value_only)?`<span class="bs bw">💎 шукаю</span>`:`<span class="bs bw">очікування</span>`;
+    let sh=`<span class="bs bw">очікування</span>`;
     if(m.value){
       sh=`<span class="bs ${m.value.side==="UP"?"bu":"bd"}">💎 ${m.value.side==="UP"?"ВГОРУ":"ВНИЗ"} ${Math.round(m.value.mkt_price*100)}¢</span>`;
     }else if(m.stale){
@@ -3780,7 +3779,7 @@ document.getElementById("vclose").onclick=()=>document.getElementById("vpop").cl
 document.getElementById("vpop").onclick=e=>{if(e.target.id==="vpop")e.target.classList.remove("open")};
 for(const sx of ["","15"]){
   const post=o=>fetch("/api/signal_cfg",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)});
-  E("vonly",sx).onclick=function(){post({value_only:!(VS[sx].d&&VS[sx].d.sig_cfg&&VS[sx].d.sig_cfg.value_only)}).then(()=>refresh(sx))};
+  E("vonly",sx).onclick=function(){post({value_on:!(VS[sx].d&&VS[sx].d.sig_cfg&&VS[sx].d.sig_cfg.value_on!==false)}).then(()=>refresh(sx))};
   E("vask",sx).onchange=function(){const v=Math.max(1,Math.min(50,parseInt(this.value,10)||15));this.value=v;post({v_max_ask:v})};
   E("vedge",sx).onchange=function(){const v=Math.max(5,Math.min(95,parseInt(this.value,10)||30));this.value=v;post({v_min_edge:v})};
   for(const k of ["min","max"]){
@@ -3991,9 +3990,9 @@ _PANELS = r"""<div class="top" id="top@@"></div>
   <div class="pt"><span>Ринки</span><span id="tmr@@"></span></div>
   <div class="prow" style="margin:2px 0 4px"><label style="flex:1">Сигнал лише якщо ринок від</label><input class="inp" id="smin@@" type="number" inputmode="numeric" style="max-width:56px;flex:none"><label style="min-width:26px;text-align:center">до</label><input class="inp" id="smax@@" type="number" inputmode="numeric" style="max-width:56px;flex:none"><span style="color:var(--muted);font-size:.8rem;margin-left:6px">¢</span></div>
   <div style="font-size:.68rem;color:var(--muted);line-height:1.45;margin-bottom:8px">Ціна потрібної сторони на Polymarket має бути в цьому діапазоні, інакше сигнал тримається. Якщо ціна до кінця вікна потрапить у діапазон, сигнал з'явиться. 0 = без обмеження з того боку.</div>
-  <div style="margin:8px 0 4px"><button id="vonly@@" class="pbtn" style="width:100%;padding:9px;border-radius:10px">💎 Тільки «ринок помиляється»: ВИМК</button></div>
+  <div style="margin:8px 0 4px"><button id="vonly@@" class="pbtn" style="width:100%;padding:9px;border-radius:10px">💎 «Ринок помиляється» разом з основними: УВІМК</button></div>
   <div class="prow" style="margin:2px 0 4px"><label style="flex:1">Сторона коштує до</label><input class="inp" id="vask@@" type="number" inputmode="numeric" style="max-width:56px;flex:none"><span style="color:var(--muted);font-size:.8rem;margin:0 8px 0 6px">¢</span><label style="flex:1">edge від</label><input class="inp" id="vedge@@" type="number" inputmode="numeric" style="max-width:56px;flex:none"><span style="color:var(--muted);font-size:.8rem;margin-left:6px">%</span></div>
-  <div style="font-size:.68rem;color:var(--muted);line-height:1.45;margin-bottom:8px">💎 = ринок продає сторону дешево (наприклад, 4¢), а модель ціни вважає її майже певною (від 85%), біржа не заперечує. Такий квиток платить у десятки разів. Сигнал з'являється один раз на вікно. Увімкнений режим «тільки 💎» ховає усі звичайні сигнали. Нижче видно, скільки таких виграло і який ROI: дешеві квитки часто програють, тому дивись на факти, а не на окремий приклад.</div>
+  <div style="font-size:.68rem;color:var(--muted);line-height:1.45;margin-bottom:8px">💎 = ринок продає сторону дешево (наприклад, 4¢), а модель ціни вважає її майже певною (від 85%), біржа не заперечує. Такий квиток платить у десятки разів. Сигнал з'являється один раз на вікно. 💎 показуються в історії разом зі звичайними прогнозами; ціну і edge можна міняти тут. Нижче видно, скільки таких виграло і який ROI: дешеві квитки часто програють, тому дивись на факти, а не на окремий приклад.</div>
   <div class="mrow h"><div>Актив</div><div>Open</div><div>Now</div><div>Сигнал</div></div>
   <div id="mkt@@"></div>
 </div>
