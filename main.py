@@ -4084,6 +4084,15 @@ class PasswordMiddleware(BaseHTTPMiddleware):
                         headers={"WWW-Authenticate": 'Basic realm="Signals"'})
 
 
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    await on_startup()
+    yield
+
+
 app = Starlette(
     routes=[
         Route("/", dashboard),
@@ -4100,6 +4109,6 @@ app = Starlette(
         Route("/api/live/arm", api_live_arm, methods=["POST"]),
         Route("/health", health),
     ],
-    on_startup=[on_startup],
+    lifespan=_lifespan,
     middleware=[Middleware(PasswordMiddleware)],
 )

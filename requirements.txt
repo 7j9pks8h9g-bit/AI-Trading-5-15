@@ -1,4 +1,4 @@
 httpx
 websockets
-starlette
+starlette>=0.37
 uvicorn
