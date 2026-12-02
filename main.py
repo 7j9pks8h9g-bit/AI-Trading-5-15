@@ -453,7 +453,7 @@ def ref_handle(raw) -> bool:
     now = time.time()
     ref_diag["msgs"] += 1
     ref_diag["last_msg"] = now
-    if CB_FALLBACK and not polybolt_healthy():
+    if CB_FALLBACK and not pb_fresh(sym):
         # fallback price source (Coinbase spot) while PolyBolt is down; NOT identical to Polymarket's Chainlink price
         live_chainlink[sym] = px
         live_chainlink_ts[sym] = time.monotonic()
@@ -924,6 +924,45 @@ def tg_signal(entry: dict, tf_key: str) -> None:
 async def api_tg_test(request):
     ok = await tg_send("✅ Тест: Telegram-сповіщення бота працюють.") if TG_ON else False
     return JSONResponse({"on": TG_ON, "sent_ok": ok, "diag": tg_diag})
+
+
+# ====================== One-time CLOB API key creation (run on the server, result goes to the Render LOGS only) ======================
+# Set MAKE_KEYS=1 and POLYMARKET_PRIVATE_KEY=<wallet private key> in Render -> the bot prints the three API values to the logs once.
+# Afterwards DELETE both variables and put the three values into POLYMARKET_API_KEY / _SECRET / _PASSPHRASE.
+def _make_keys_blocking() -> None:
+    import subprocess
+    import sys
+    import tempfile
+    pk = os.getenv("POLYMARKET_PRIVATE_KEY", "").strip().strip('"').strip("'")
+    if not pk:
+        logger.warning("MAKE_KEYS: POLYMARKET_PRIVATE_KEY is not set")
+        return
+    try:
+        try:
+            from py_clob_client.client import ClobClient          # already installed?
+        except Exception:
+            target = os.path.join(tempfile.gettempdir(), "pk_clob")
+            logger.warning("MAKE_KEYS: installing py-clob-client (about a minute)...")
+            r = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--target", target, "py-clob-client"],
+                               capture_output=True, text=True, timeout=900)
+            if r.returncode != 0:
+                logger.warning("MAKE_KEYS: pip failed: " + (r.stderr or r.stdout)[-400:].replace(pk, "***"))
+                return
+            sys.path.insert(0, target)
+            from py_clob_client.client import ClobClient
+        c = ClobClient("https://clob.polymarket.com", key=pk, chain_id=137)
+        cr = c.create_or_derive_api_creds()
+        logger.warning("MAKE_KEYS ===== COPY THESE THREE VALUES INTO RENDER =====")
+        logger.warning("POLYMARKET_API_KEY=" + str(cr.api_key))
+        logger.warning("POLYMARKET_API_SECRET=" + str(cr.api_secret))
+        logger.warning("POLYMARKET_API_PASSPHRASE=" + str(cr.api_passphrase))
+        logger.warning("MAKE_KEYS ===== NOW DELETE MAKE_KEYS AND POLYMARKET_PRIVATE_KEY FROM RENDER =====")
+    except Exception as e:
+        logger.warning("MAKE_KEYS failed: " + repr(e).replace(pk, "***")[:300])
+
+
+async def make_keys_once():
+    await asyncio.to_thread(_make_keys_blocking)
 
 
 def paper_skip(w: dict, coin: str, side: str, start_unix: int, reason: str):
@@ -2554,6 +2593,15 @@ pb_diag = {"on": POLYBOLT_ON, "connected": False, "authed": False, "msgs": 0, "t
            "spot_last": 0.0, "acks": {}}
 
 
+pb_coin_ts: Dict[str, float] = {}      # monotonic time of the last PolyBolt (Chainlink) tick per coin
+
+
+def pb_fresh(sym: str) -> bool:
+    """True while PolyBolt delivers fresh ticks for THIS coin; the fallback feed then stays out of the way for that coin only."""
+    t = pb_coin_ts.get(sym)
+    return t is not None and (time.monotonic() - t) < max(4.0, CL_FRESH_SEC - 3.0)
+
+
 def polybolt_healthy(max_age: float = 20.0) -> bool:
     """True while PolyBolt is delivering live Chainlink spot prices (then the legacy RTDS fallback stays idle)."""
     return bool(pb_diag.get("authed")) and (time.time() - float(pb_diag.get("spot_last") or 0.0)) < max_age
@@ -2658,6 +2706,7 @@ async def polybolt_session():
                     if not m_.get("snapshot"):
                         live_chainlink[usdt_] = v
                         live_chainlink_ts[usdt_] = time.monotonic()
+                        pb_coin_ts[usdt_] = time.monotonic()
                         pb_diag["spot_last"] = time.time()
                 # the snapshot holds the last ~2 minutes: use its newest point right away (otherwise a coin has no price
                 # after every (re)connect until the first live tick arrives), but only if that point is itself still fresh
@@ -2667,6 +2716,7 @@ async def polybolt_session():
                     if 0 <= age <= CL_FRESH_SEC - 1.0 and time.monotonic() - live_chainlink_ts.get(usdt_, 0.0) > age:
                         live_chainlink[usdt_] = v_last
                         live_chainlink_ts[usdt_] = time.monotonic() - age
+                        pb_coin_ts[usdt_] = time.monotonic() - age
                         pb_diag["spot_last"] = max(float(pb_diag.get("spot_last") or 0.0), t_last)
                 pb_diag["spot_msgs"] += 1
 
@@ -2683,9 +2733,11 @@ async def polybolt_loop():
             pb_diag["connected"] = pb_diag["authed"] = False
             pb_diag["error"] = _pb_scrub(repr(e))[:150]
             pb_diag["reconnects"] += 1
+            if "auth refused" in pb_diag["error"]:
+                delay = max(delay, 300.0)      # wrong keys: retrying every minute does not help (and spams Polymarket)
             logger.warning(f"PolyBolt reconnect in {delay:.0f}s: {pb_diag['error']}")
         await asyncio.sleep(delay)
-        delay = min(delay * 2, 60.0)
+        delay = min(delay * 2, 300.0 if delay >= 300.0 else 60.0)
 
 
 def _num(v) -> Optional[float]:
@@ -3101,7 +3153,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
             pick = (tw_, "twap60", True, since >= OPEN_TWAP_SETTLE_SEC)
         elif ws.source != "twap60" and since >= OPEN_TWAP_WAIT:
             est_ = ws.open_est or local_twap(symbol, start_unix)
-            if BASIS_FIX and est_ and ws.open_api is not None and not polybolt_healthy():
+            if BASIS_FIX and est_ and ws.open_api is not None and not pb_fresh(symbol):
                 ws.open_est = est_
                 pick = (ws.open_api, "polymarket", True,
                         since >= OPEN_SETTLE_SEC and since - (ws.open_changed_at or 0.0) >= OPEN_STABLE_SEC)
@@ -3125,7 +3177,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
     if seconds_passed >= tf.seconds:
         return True        # window just ended; the next tick will open the new one
     price = live_chainlink.get(symbol, price)
-    if BASIS_FIX and ws.source == "polymarket" and ws.open_est and ws.open_api and not polybolt_healthy():
+    if BASIS_FIX and ws.source == "polymarket" and ws.open_est and ws.open_api and not pb_fresh(symbol):
         basis_ = ws.open_api / ws.open_est
         if 0.995 < basis_ < 1.005:                 # sanity: a real basis is a few bps, anything bigger is bad data
             price = price * basis_
@@ -4118,6 +4170,8 @@ async def dashboard(request):
 
 
 async def on_startup():
+    if os.getenv("MAKE_KEYS", "").strip().lower() in ("1", "true", "yes") and os.getenv("POLYMARKET_PRIVATE_KEY", "").strip():
+        spawn(make_keys_once())
     # PolyBolt is the main price feed; the legacy RTDS feed runs only as a fallback while PolyBolt is not delivering.
     spawn(supervise("pyth_fallback", pyth_loop))
     if QUOTES_ON:

@@ -32,3 +32,8 @@ Open беремо з Polymarket, а поточну ціну Coinbase множи�
 Змінні в Render: TELEGRAM_BOT_TOKEN (від @BotFather) і TELEGRAM_CHAT_ID (ваш id; кілька id через кому).
 Повідомлення йде в ту саму мить, коли сигнал потрапляє в історію (звичайний і 💎). Перевірка: відкрити /api/tg_test.
 Історія: HISTORY_KEEP=200 (лише список і лічильники на дашборді, на сигнали й угоди не впливає).
+
+## Створення ключів CLOB прямо на сервері (без Colab)
+У Render додайте змінні MAKE_KEYS=1 і POLYMARKET_PRIVATE_KEY=<приватний ключ>, збережіть (буде перезапуск).
+Через ~1-2 хв у Logs з'являться три рядки POLYMARKET_API_KEY / _SECRET / _PASSPHRASE.
+Скопіюйте їх у змінні Render, а MAKE_KEYS і POLYMARKET_PRIVATE_KEY видаліть.
