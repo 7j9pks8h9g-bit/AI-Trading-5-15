@@ -48,7 +48,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "150"))                             # signals kept / shown in the history
+HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
 CALIB_FILE_15 = os.getenv("CALIB_FILE_15", "calib15.json")
@@ -851,6 +851,79 @@ def spawn(coro):
     _bg_tasks.add(t)
     t.add_done_callback(_bg_tasks.discard)
     return t
+
+
+# ====================== Telegram notifications ======================
+# Set TELEGRAM_BOT_TOKEN (from @BotFather) and TELEGRAM_CHAT_ID (your chat id; several ids separated by commas) in Render.
+# A message is sent in the same moment a signal is added to the history (normal forecast and the 💎 "market is wrong" one).
+TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT_IDS = [c.strip() for c in os.getenv("TELEGRAM_CHAT_ID", "").split(",") if c.strip()]
+TG_ON = bool(TG_TOKEN and TG_CHAT_IDS) and os.getenv("TELEGRAM_ENABLED", "true").strip().lower() == "true"
+tg_diag = {"on": TG_ON, "token_set": bool(TG_TOKEN), "chat_ids": len(TG_CHAT_IDS), "sent": 0, "fail": 0, "error": None, "last": 0.0}
+
+
+def _tg_scrub(x: str) -> str:
+    return x.replace(TG_TOKEN, "***") if TG_TOKEN else x
+
+
+async def tg_send(text: str) -> bool:
+    """Send a plain-text message to every configured chat. Never raises: a Telegram problem must not affect trading."""
+    if not TG_ON:
+        return False
+    ok_all = True
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as c:
+            for chat in TG_CHAT_IDS:
+                try:
+                    r = await c.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                                     json={"chat_id": chat, "text": text, "disable_web_page_preview": True})
+                    if r.status_code == 200:
+                        tg_diag["sent"] += 1
+                        tg_diag["last"] = time.time()
+                        tg_diag["error"] = None
+                    else:
+                        ok_all = False
+                        tg_diag["fail"] += 1
+                        tg_diag["error"] = _tg_scrub(f"HTTP {r.status_code}: {r.text[:120]}")
+                except Exception as e:
+                    ok_all = False
+                    tg_diag["fail"] += 1
+                    tg_diag["error"] = _tg_scrub(repr(e))[:150]
+    except Exception as e:
+        ok_all = False
+        tg_diag["error"] = _tg_scrub(repr(e))[:150]
+    return ok_all
+
+
+def tg_signal(entry: dict, tf_key: str) -> None:
+    """Fire-and-forget Telegram message for one signal entry."""
+    if not TG_ON:
+        return
+    try:
+        up = entry.get("side") == "UP"
+        coin = entry.get("symbol", "?")
+        value = entry.get("mode") == "value"
+        head = ("💎 " if value else ("🟢 " if up else "🔴 ")) + f"{coin} {'▲ UP' if up else '▼ DOWN'} · {tf_key}"
+        lines = [head]
+        conf = entry.get("confidence")
+        if conf is not None:
+            lines.append(f"Впевненість: {float(conf) * 100:.0f}%")
+        if entry.get("lead_bps") is not None:
+            lines.append(f"Відрив від open: {float(entry['lead_bps']):+.1f} bps")
+        px, op = entry.get("price"), entry.get("open")
+        if px and op:
+            lines.append(f"Ціна {px:,.4f}".rstrip("0").rstrip(".") + f" · open {op:,.4f}".rstrip("0").rstrip("."))
+        if value:
+            lines.append(f"Ринок продає за {float(entry.get('mkt_price') or 0) * 100:.0f}¢ · edge {entry.get('edge')}%")
+        lines.append(f"Секунда вікна: {entry.get('fired_at')}")
+        spawn(tg_send("\n".join(lines)))
+    except Exception as e:
+        logger.debug(f"tg_signal: {e}")
+
+
+async def api_tg_test(request):
+    ok = await tg_send("✅ Тест: Telegram-сповіщення бота працюють.") if TG_ON else False
+    return JSONResponse({"on": TG_ON, "sent_ok": ok, "diag": tg_diag})
 
 
 def paper_skip(w: dict, coin: str, side: str, start_unix: int, reason: str):
@@ -2262,6 +2335,7 @@ async def value_scan(client: httpx.AsyncClient, symbol: str, ws: "WindowState", 
         }
         ws.value_entry = entry
         tf.signal_history.insert(0, entry)
+        tg_signal(entry, tf.key)
         if len(tf.signal_history) > HISTORY_KEEP:
             del tf.signal_history[HISTORY_KEEP:]
         if tf is TF5:
@@ -3158,6 +3232,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
             entry["exp_move"], entry["exp_bps"], entry["p_up"] = fcx["exp"], fcx["exp_bps"], fcx["p_up"]
         ws.last_signal = entry
         signal_history.insert(0, entry)
+        tg_signal(entry, tf.key)
         if is5:            # virtual wallets (and live, via wallet 1) trade only 5m signals
             ctx = build_entry_ctx(symbol, signal["side"], start_unix, seconds_passed, abs(signal.get("lead_bps") or 0.0), tf)
             entry["ind"] = _ind_summary(ctx)
@@ -3349,7 +3424,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
-                         "pyth": pyth_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
+                         "pyth": pyth_diag, "telegram": tg_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
                          "feed_source": ("polybolt" if polybolt_healthy() else ("pyth" if pyth_diag["active"] else ("coinbase" if time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15 else "none"))), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
@@ -4230,6 +4305,7 @@ app = Starlette(
         Route("/api/status", api_status),
         Route("/api/ticks", api_ticks),
         Route("/api/open_debug", api_open_debug),
+        Route("/api/tg_test", api_tg_test),
         Route("/api/paper", api_paper),
         Route("/api/paper/config", api_paper_config, methods=["POST"]),
         Route("/api/paper/reset", api_paper_reset, methods=["POST"]),

@@ -27,3 +27,8 @@ Pyth Hermes теж став платним/з ключем (401), тому за 
 ## BASIS_FIX (коли ціна береться не з PolyBolt)
 Open беремо з Polymarket, а поточну ціну Coinbase множимо на (open Polymarket / власна середня Coinbase на старті вікна),
 щоб «bps від open» був порівнянний з тим, як рахує Polymarket. Вимкнути: BASIS_FIX=false. Діагностика: /api/open_debug.
+
+## Telegram
+Змінні в Render: TELEGRAM_BOT_TOKEN (від @BotFather) і TELEGRAM_CHAT_ID (ваш id; кілька id через кому).
+Повідомлення йде в ту саму мить, коли сигнал потрапляє в історію (звичайний і 💎). Перевірка: відкрити /api/tg_test.
+Історія: HISTORY_KEEP=200 (лише список і лічильники на дашборді, на сигнали й угоди не впливає).
