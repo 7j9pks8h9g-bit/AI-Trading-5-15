@@ -48,6 +48,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
+BUILD_TAG = "2026-12-02-r10-makekeys"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -365,12 +366,30 @@ def twap_final_minute(series, secs: int = WINDOW_SECONDS) -> Optional[float]:
     return sum(pts) / len(pts) if len(pts) >= 5 else None
 
 
+_pm_cool_until = 0.0     # monotonic time until which polymarket.com/api/crypto/crypto-price is left alone after an HTTP 429
+
+
+def _pm_rate_limited(r) -> bool:
+    """On HTTP 429 stop calling the endpoint for a while (it was hammered every 2 s per coin and answered 429 over and over)."""
+    global _pm_cool_until
+    if r.status_code != 429:
+        return False
+    try:
+        wait = float(r.headers.get("retry-after", "10"))
+    except Exception:
+        wait = 10.0
+    _pm_cool_until = time.monotonic() + min(max(wait, 8.0), 30.0)
+    return True
+
+
 async def fetch_polymarket_open(client: httpx.AsyncClient, symbol: str, start_unix: int, tf: Optional[TF] = None) -> Optional[float]:
     """Price to Beat straight from Polymarket (same endpoint the website uses)."""
     secs, variant = (tf.seconds, tf.variant) if tf else (WINDOW_SECONDS, "fiveminute")
     base = symbol.replace("USDT", "")
     start_iso = datetime.fromtimestamp(start_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     end_iso = datetime.fromtimestamp(start_unix + secs, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if time.monotonic() < _pm_cool_until:
+        return None
     try:
         r = await client.get(
             "https://polymarket.com/api/crypto/crypto-price",
@@ -382,6 +401,8 @@ async def fetch_polymarket_open(client: httpx.AsyncClient, symbol: str, start_un
             },
             timeout=3.0,
         )
+        if _pm_rate_limited(r):
+            return None
         if r.status_code == 200:
             val = r.json().get("openPrice")
             if val is not None:
@@ -397,12 +418,16 @@ async def fetch_polymarket_close(client: httpx.AsyncClient, symbol: str, start_u
     base = symbol.replace("USDT", "")
     start_iso = datetime.fromtimestamp(start_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     end_iso = datetime.fromtimestamp(start_unix + secs, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if time.monotonic() < _pm_cool_until:
+        return None
     try:
         r = await client.get(
             "https://polymarket.com/api/crypto/crypto-price",
             params={"symbol": base, "eventStartTime": start_iso, "variant": variant, "endDate": end_iso},
             timeout=3.0,
         )
+        if _pm_rate_limited(r):
+            return None
         if r.status_code == 200:
             val = r.json().get("closePrice")
             if val is not None:
@@ -3138,7 +3163,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
     mono_ = time.monotonic()
     need_api = ws.source != "twap60" or (ws.open_api is None and since >= 20)
     if need_api and since < OPEN_REFRESH_UNTIL and mono_ >= ws.open_next_poll:
-        ws.open_next_poll = mono_ + (2.0 if since < 45 else 10.0)
+        ws.open_next_poll = mono_ + (3.0 if since < 45 else 10.0)
         v_ = await fetch_polymarket_open(client, symbol, start_unix, tf)
         if v_ is not None:
             if ws.open_api is None or v_ != ws.open_api:
@@ -3476,7 +3501,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
-                         "pyth": pyth_diag, "telegram": tg_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
+                         "build": BUILD_TAG, "make_keys_available": True, "pyth": pyth_diag, "telegram": tg_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
                          "feed_source": ("polybolt" if polybolt_healthy() else ("pyth" if pyth_diag["active"] else ("coinbase" if time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15 else "none"))), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
