@@ -48,7 +48,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-BUILD_TAG = "2026-12-02-r10-makekeys"
+BUILD_TAG = "2026-12-02-r12-makekeys-diag-carry"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -456,6 +456,7 @@ CB_FALLBACK = os.getenv("COINBASE_FALLBACK", "true").strip().lower() == "true"
 # While a fallback price feed (Coinbase) is used, its price sits a few bps away from Polymarket's Chainlink price. With BASIS_FIX the
 # Polymarket open is used as the price to beat and our live price is scaled by (Polymarket open / our own mean at the window start),
 # so "bps from open" stays comparable to what Polymarket will settle on.
+CB_CARRY_SEC = float(os.getenv("CB_CARRY_SEC", "45"))
 BASIS_FIX = os.getenv("BASIS_FIX", "true").strip().lower() == "true"
 _REF_REV = {v: k for k, v in REF_PRODUCTS.items()}
 ref_hist: Dict[str, deque] = {s_: deque(maxlen=3000) for s_ in SYMBOLS}      # (unix_ts, price), one tick per 0.5 s per coin
@@ -486,6 +487,12 @@ def ref_handle(raw) -> bool:
         if not h_ or now >= h_[-1][0] + 0.3:
             h_.append((now, px))
         ref_diag["fallback_last"] = now
+        # a quiet coin (e.g. DOGE) can go >15 s without a trade while the Coinbase connection is alive: its last price is still
+        # current, so it is carried forward for up to CB_CARRY_SEC instead of pausing the coin
+        for other in REF_PRODUCTS:
+            if other != sym and not pb_fresh(other) and live_chainlink.get(other) is not None:
+                if time.monotonic() - live_chainlink_ts.get(other, 0.0) < CB_CARRY_SEC:
+                    live_chainlink_ts[other] = time.monotonic()
     if now - _ref_last_store.get(sym, 0.0) >= 0.5:
         _ref_last_store[sym] = now
         ref_hist[sym].append((now, px))
@@ -954,6 +961,9 @@ async def api_tg_test(request):
 # ====================== One-time CLOB API key creation (run on the server, result goes to the Render LOGS only) ======================
 # Set MAKE_KEYS=1 and POLYMARKET_PRIVATE_KEY=<wallet private key> in Render -> the bot prints the three API values to the logs once.
 # Afterwards DELETE both variables and put the three values into POLYMARKET_API_KEY / _SECRET / _PASSPHRASE.
+mk_diag = {"requested": False, "private_key_set": False, "state": "idle", "error": None}
+
+
 def _make_keys_blocking() -> None:
     import subprocess
     import sys
@@ -961,7 +971,10 @@ def _make_keys_blocking() -> None:
     pk = os.getenv("POLYMARKET_PRIVATE_KEY", "").strip().strip('"').strip("'")
     if not pk:
         logger.warning("MAKE_KEYS: POLYMARKET_PRIVATE_KEY is not set")
+        mk_diag["state"] = "failed"
+        mk_diag["error"] = "POLYMARKET_PRIVATE_KEY is empty"
         return
+    mk_diag["state"] = "running"
     try:
         try:
             from py_clob_client.client import ClobClient          # already installed?
@@ -972,6 +985,8 @@ def _make_keys_blocking() -> None:
                                capture_output=True, text=True, timeout=900)
             if r.returncode != 0:
                 logger.warning("MAKE_KEYS: pip failed: " + (r.stderr or r.stdout)[-400:].replace(pk, "***"))
+                mk_diag["state"] = "failed"
+                mk_diag["error"] = "pip install failed: " + (r.stderr or r.stdout)[-200:].replace(pk, "***")
                 return
             sys.path.insert(0, target)
             from py_clob_client.client import ClobClient
@@ -982,8 +997,11 @@ def _make_keys_blocking() -> None:
         logger.warning("POLYMARKET_API_SECRET=" + str(cr.api_secret))
         logger.warning("POLYMARKET_API_PASSPHRASE=" + str(cr.api_passphrase))
         logger.warning("MAKE_KEYS ===== NOW DELETE MAKE_KEYS AND POLYMARKET_PRIVATE_KEY FROM RENDER =====")
+        mk_diag["state"] = "done (see Logs)"
     except Exception as e:
         logger.warning("MAKE_KEYS failed: " + repr(e).replace(pk, "***")[:300])
+        mk_diag["state"] = "failed"
+        mk_diag["error"] = repr(e).replace(pk, "***")[:200]
 
 
 async def make_keys_once():
@@ -3501,7 +3519,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
-                         "build": BUILD_TAG, "make_keys_available": True, "pyth": pyth_diag, "telegram": tg_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
+                         "build": BUILD_TAG, "make_keys": mk_diag, "pyth": pyth_diag, "telegram": tg_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
                          "feed_source": ("polybolt" if polybolt_healthy() else ("pyth" if pyth_diag["active"] else ("coinbase" if time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15 else "none"))), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
@@ -4195,7 +4213,10 @@ async def dashboard(request):
 
 
 async def on_startup():
-    if os.getenv("MAKE_KEYS", "").strip().lower() in ("1", "true", "yes") and os.getenv("POLYMARKET_PRIVATE_KEY", "").strip():
+    mk_diag["requested"] = os.getenv("MAKE_KEYS", "").strip().lower() in ("1", "true", "yes")
+    mk_diag["private_key_set"] = bool(os.getenv("POLYMARKET_PRIVATE_KEY", "").strip())
+    logger.warning(f"MAKE_KEYS startup check: requested={mk_diag['requested']} private_key_set={mk_diag['private_key_set']}")
+    if mk_diag["requested"] and mk_diag["private_key_set"]:
         spawn(make_keys_once())
     # PolyBolt is the main price feed; the legacy RTDS feed runs only as a fallback while PolyBolt is not delivering.
     spawn(supervise("pyth_fallback", pyth_loop))
