@@ -48,7 +48,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-BUILD_TAG = "2026-12-02-r12-makekeys-diag-carry"
+BUILD_TAG = "2026-12-03-r13-apply-keys"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -964,7 +964,7 @@ async def api_tg_test(request):
 mk_diag = {"requested": False, "private_key_set": False, "state": "idle", "error": None}
 
 
-def _make_keys_blocking() -> None:
+def _make_keys_blocking():
     import subprocess
     import sys
     import tempfile
@@ -998,6 +998,7 @@ def _make_keys_blocking() -> None:
         logger.warning("POLYMARKET_API_PASSPHRASE=" + str(cr.api_passphrase))
         logger.warning("MAKE_KEYS ===== NOW DELETE MAKE_KEYS AND POLYMARKET_PRIVATE_KEY FROM RENDER =====")
         mk_diag["state"] = "done (see Logs)"
+        return (str(cr.api_key), str(cr.api_secret), str(cr.api_passphrase))
     except Exception as e:
         logger.warning("MAKE_KEYS failed: " + repr(e).replace(pk, "***")[:300])
         mk_diag["state"] = "failed"
@@ -1005,7 +1006,16 @@ def _make_keys_blocking() -> None:
 
 
 async def make_keys_once():
-    await asyncio.to_thread(_make_keys_blocking)
+    global PB_KEY, PB_SECRET, PB_PASS
+    creds = await asyncio.to_thread(_make_keys_blocking)
+    if creds and os.getenv("MAKE_KEYS_APPLY", "true").strip().lower() == "true":
+        # use the freshly derived credentials right now, in memory: no copy-paste into Render (where 0/O, 1/l, spaces go wrong)
+        PB_KEY, PB_SECRET, PB_PASS = (_clean_cred(c) for c in creds)
+        mk_diag["state"] = "done: new keys applied in memory"
+        pb_diag["error"] = None
+        if pb_wake is not None:
+            pb_wake.set()
+        logger.warning("MAKE_KEYS: new credentials applied in memory, PolyBolt reconnecting now")
 
 
 def paper_skip(w: dict, coin: str, side: str, start_unix: int, reason: str):
@@ -2621,9 +2631,15 @@ diag: dict = {"rtds_reconnects": 0, "last_reconnect": "", "last_reconnect_at": N
 # The old public RTDS price topics are being retired. PolyBolt carries the same Chainlink prices and the official 60 s TWAP
 # for all seven coins, but needs the CLOB API credentials (set them as environment variables in Render, never in the code):
 #   POLYMARKET_API_KEY, POLYMARKET_API_SECRET, POLYMARKET_API_PASSPHRASE
-PB_KEY = (os.getenv("POLYMARKET_API_KEY") or os.getenv("CLOB_API_KEY") or "").strip()
-PB_SECRET = (os.getenv("POLYMARKET_API_SECRET") or os.getenv("CLOB_API_SECRET") or "").strip()
-PB_PASS = (os.getenv("POLYMARKET_API_PASSPHRASE") or os.getenv("POLYMARKET_PASSPHRASE") or os.getenv("CLOB_API_PASSPHRASE") or "").strip()
+def _clean_cred(v: str) -> str:
+    """CLOB credentials never contain spaces / quotes / line breaks; a copy-paste from a wrapped log line often adds them."""
+    return "".join(ch for ch in (v or "") if not ch.isspace() and ch not in "\"'")
+
+
+PB_KEY = _clean_cred(os.getenv("POLYMARKET_API_KEY") or os.getenv("CLOB_API_KEY") or "")
+PB_SECRET = _clean_cred(os.getenv("POLYMARKET_API_SECRET") or os.getenv("CLOB_API_SECRET") or "")
+PB_PASS = _clean_cred(os.getenv("POLYMARKET_API_PASSPHRASE") or os.getenv("POLYMARKET_PASSPHRASE") or os.getenv("CLOB_API_PASSPHRASE") or "")
+pb_wake = None   # asyncio.Event, created inside the running loop (see polybolt_loop)
 CHAINLINK_API_KEY = (os.getenv("CHAINLINK_API_KEY") or "").strip()  # not used by PolyBolt auth; kept only for display in /health
 PB_MISSING_ENV = [name for name, value in (
     ("POLYMARKET_API_KEY", PB_KEY),
@@ -2765,6 +2781,8 @@ async def polybolt_session():
 
 
 async def polybolt_loop():
+    global pb_wake
+    pb_wake = asyncio.Event()
     delay = 3.0
     while True:
         try:
@@ -2779,7 +2797,13 @@ async def polybolt_loop():
             if "auth refused" in pb_diag["error"]:
                 delay = max(delay, 300.0)      # wrong keys: retrying every minute does not help (and spams Polymarket)
             logger.warning(f"PolyBolt reconnect in {delay:.0f}s: {pb_diag['error']}")
-        await asyncio.sleep(delay)
+        try:
+            await asyncio.wait_for(pb_wake.wait(), timeout=delay)     # new credentials applied -> retry right away
+            pb_wake.clear()
+            delay = 3.0
+            continue
+        except asyncio.TimeoutError:
+            pass
         delay = min(delay * 2, 300.0 if delay >= 300.0 else 60.0)
 
 

@@ -37,3 +37,8 @@ Open беремо з Polymarket, а поточну ціну Coinbase множи�
 У Render додайте змінні MAKE_KEYS=1 і POLYMARKET_PRIVATE_KEY=<приватний ключ>, збережіть (буде перезапуск).
 Через ~1-2 хв у Logs з'являться три рядки POLYMARKET_API_KEY / _SECRET / _PASSPHRASE.
 Скопіюйте їх у змінні Render, а MAKE_KEYS і POLYMARKET_PRIVATE_KEY видаліть.
+
+## r13: ключі застосовуються автоматично
+Після створення ключів (MAKE_KEYS) бот одразу використовує їх у пам'яті й перепідключає PolyBolt, нічого копіювати в Render не треба.
+Поки POLYMARKET_PRIVATE_KEY і MAKE_KEYS стоять у Render, ключі створюються заново при кожному старті (результат той самий).
+Також значення POLYMARKET_API_* очищаються від пробілів, лапок і переносів рядків.
