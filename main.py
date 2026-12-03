@@ -48,7 +48,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-BUILD_TAG = "2026-12-03-r13-apply-keys"
+BUILD_TAG = "2026-12-03-r16-accuracy-gate"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -665,6 +665,31 @@ def stat_early_signal(symbol: str, ws: "WindowState", price: float, seconds_pass
         return None
 
 
+# ---- Accuracy gate: a normal / early signal is released only if OUR OWN recorded history says that this exact situation
+# (checkpoint second + lead band) really was right often enough. No / too little history = the signal passes unchanged.
+ACC_GATE = os.getenv("ACC_GATE", "on").strip().lower() in ("on", "1", "true", "yes")
+ACC_MIN_WR = float(os.getenv("ACC_MIN_WR", "85"))        # percent: recorded win rate needed for this second + lead size
+ACC_MIN_N = int(os.getenv("ACC_MIN_N", "40"))            # at least this many recorded cases in the cell
+acc_diag = {"on": ACC_GATE, "min_wr": ACC_MIN_WR, "min_n": ACC_MIN_N, "passed": 0, "blocked": 0, "no_data": 0, "last_block": None}
+
+
+def acc_cell(tf: TF, seconds_passed: int, lead_abs: float) -> Optional[dict]:
+    """Recorded stats {n, wr, pnl, lb} for the checkpoint at/below this second and the lead band; None if unknown."""
+    try:
+        cps = [c for c in tf.cps if c <= seconds_passed]
+        if not cps or not tf.calib:
+            return None
+        band = None
+        for b in STAT_BANDS:
+            if lead_abs >= b * tf.lead_scale:
+                band = b
+        if band is None:
+            return None
+        return _edge_table(tf).get((cps[-1], band))
+    except Exception:
+        return None
+
+
 def _to_ts(v) -> float:
     if v is None:
         return 0.0
@@ -928,7 +953,11 @@ async def tg_send(text: str) -> bool:
 
 
 def tg_signal(entry: dict, tf_key: str) -> None:
-    """Fire-and-forget Telegram message for one signal entry."""
+    """Log the signal for the full history and send a Telegram message for it (fire-and-forget)."""
+    try:
+        full_log_add(entry, tf_key)
+    except Exception as e:
+        logger.debug(f"full_log_add: {e}")
     if not TG_ON:
         return
     try:
@@ -945,6 +974,8 @@ def tg_signal(entry: dict, tf_key: str) -> None:
         px, op = entry.get("price"), entry.get("open")
         if px and op:
             lines.append(f"Ціна {px:,.4f}".rstrip("0").rstrip(".") + f" · open {op:,.4f}".rstrip("0").rstrip("."))
+        if entry.get("hist_wr") is not None:
+            lines.append(f"Історично в такій ситуації: {entry['hist_wr']}% (n={entry.get('hist_n')})")
         if value:
             lines.append(f"Ринок продає за {float(entry.get('mkt_price') or 0) * 100:.0f}¢ · edge {entry.get('edge')}%")
         lines.append(f"Секунда вікна: {entry.get('fired_at')}")
@@ -1016,6 +1047,143 @@ async def make_keys_once():
         if pb_wake is not None:
             pb_wake.set()
         logger.warning("MAKE_KEYS: new credentials applied in memory, PolyBolt reconnecting now")
+
+
+# ====================== Full signal log (longer than the dashboard list) + Telegram commands ======================
+FULL_LOG_MAX = int(os.getenv("FULL_LOG_MAX", "5000"))
+HISTORY_LOG_FILE = os.getenv("HISTORY_LOG_FILE", "signals_log.json")
+full_log: "deque" = deque(maxlen=FULL_LOG_MAX)       # same dict objects as the dashboard history, so results update here too
+_full_log_dirty = False
+
+
+def full_log_add(entry: dict, tf_key: str) -> None:
+    global _full_log_dirty
+    entry["tf"] = tf_key
+    full_log.appendleft(entry)
+    _full_log_dirty = True
+
+
+def history_load() -> None:
+    """Restore the log after a restart (works when the file survives, e.g. on a Render Disk)."""
+    try:
+        if os.path.exists(HISTORY_LOG_FILE):
+            with open(HISTORY_LOG_FILE, "r", encoding="utf-8") as f:
+                rows = json.load(f)
+            for r in reversed(rows[:FULL_LOG_MAX]):
+                full_log.appendleft(r)
+            logger.info(f"history: restored {len(full_log)} entries from {HISTORY_LOG_FILE}")
+    except Exception as e:
+        logger.warning(f"history load failed: {e!r}")
+
+
+async def history_save_loop():
+    global _full_log_dirty
+    while True:
+        await asyncio.sleep(60)
+        if not _full_log_dirty:
+            continue
+        try:
+            tmp = HISTORY_LOG_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(list(full_log), f, ensure_ascii=False, default=str)
+            os.replace(tmp, HISTORY_LOG_FILE)
+            _full_log_dirty = False
+        except Exception as e:
+            logger.debug(f"history save failed: {e!r}")
+
+
+def history_csv() -> bytes:
+    import csv
+    import io
+    cols = ["time", "tf", "symbol", "side", "mode", "confidence", "lead_bps", "fired_at", "mkt_price", "edge",
+            "price", "open", "result", "actual", "move", "final"]
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(cols)
+    for h in full_log:
+        w.writerow([h.get(c, "") for c in cols])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def history_summary() -> str:
+    lines = [f"📊 Історія в пам'яті бота: {len(full_log)} сигналів"]
+    for tf_key in ("5m", "15m"):
+        rows = [h for h in full_log if h.get("tf") == tf_key]
+        for mode, label in (("stat", "основні"), ("value", "💎")):
+            rs = [h for h in rows if h.get("mode") == mode]
+            w = sum(1 for h in rs if h.get("result") == "win")
+            l = sum(1 for h in rs if h.get("result") == "loss")
+            if rs:
+                wr = f"{w / (w + l) * 100:.1f}%" if (w + l) else "—"
+                lines.append(f"{tf_key} {label}: {len(rs)} сигналів, win {w} / loss {l}, WR {wr}")
+    return "\n".join(lines)
+
+
+async def tg_send_document(chat: str, name: str, data: bytes, caption: str = "") -> bool:
+    if not TG_ON:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as c:
+            r = await c.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendDocument",
+                             data={"chat_id": chat, "caption": caption},
+                             files={"document": (name, data, "text/csv")})
+            return r.status_code == 200
+    except Exception as e:
+        tg_diag["error"] = _tg_scrub(repr(e))[:150]
+        return False
+
+
+def tg_result(h: dict, tf_key: str) -> None:
+    """Message when a signal settles, so the Telegram chat itself becomes the permanent history."""
+    if not TG_ON:
+        return
+    try:
+        ok = h.get("result") == "win"
+        up = h.get("side") == "UP"
+        mv = h.get("move")
+        text = (f"{'✅' if ok else '❌'} {h.get('symbol', '?')} {'▲' if up else '▼'} · {tf_key} · "
+                f"{'виграш' if ok else 'програш'}" + (f" · рух {float(mv):+g}" if mv is not None else ""))
+        spawn(tg_send(text))
+    except Exception as e:
+        logger.debug(f"tg_result: {e}")
+
+
+async def tg_poll_loop():
+    """Telegram commands from the configured chats only: /history (CSV file), /stats, /help."""
+    if not TG_ON:
+        return
+    offset = None
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=40.0) as c:
+                while True:
+                    params = {"timeout": 25}
+                    if offset is not None:
+                        params["offset"] = offset
+                    r = await c.get(f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates", params=params)
+                    if r.status_code != 200:
+                        raise RuntimeError(f"getUpdates HTTP {r.status_code}")
+                    for u in r.json().get("result", []):
+                        offset = u["update_id"] + 1
+                        msg = u.get("message") or {}
+                        chat = str((msg.get("chat") or {}).get("id"))
+                        text = (msg.get("text") or "").strip().lower()
+                        if chat not in TG_CHAT_IDS or not text.startswith("/"):
+                            continue
+                        cmd = text.split()[0].split("@")[0]
+                        if cmd == "/history":
+                            await tg_send_document(chat, "signals_history.csv", history_csv(),
+                                                   f"Уся історія в пам'яті бота: {len(full_log)} сигналів")
+                        elif cmd == "/stats":
+                            await tg_send(history_summary())
+                        elif cmd in ("/help", "/start"):
+                            await tg_send("Команди:\n/history — уся історія файлом (CSV)\n/stats — коротка статистика\n"
+                                          "Сигнали й результати приходять автоматично.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            tg_diag["error"] = _tg_scrub(repr(e))[:150]
+            await asyncio.sleep(10)
 
 
 def paper_skip(w: dict, coin: str, side: str, start_unix: int, reason: str):
@@ -2381,6 +2549,8 @@ async def _mkt_ask_once(client: httpx.AsyncClient, coin: str, side: str, start_u
 # Example: the market sells DOWN for 4c while the model gives DOWN ~100% (the price has already moved and the exchange agrees).
 # Such a ticket pays ~25x. It fires at most once per coin per window, only with the Polymarket open confirmed, only if the
 # exchange price does not disagree, and its own win/loss/ROI is tracked separately so the idea can be judged by facts.
+value_diag = {"checks": 0, "no_open": 0, "p_low": 0, "ref_block": 0, "no_ask": 0, "ask_high": 0, "edge_low": 0, "fired": 0,
+              "best_ask_when_sure": {}, "last_reason": None}
 VALUE_ON = os.getenv("VALUE_SCAN", "true").strip().lower() == "true"
 VALUE_MIN_P = float(os.getenv("VALUE_MIN_P", "0.85"))
 VALUE_FROM = float(os.getenv("VALUE_FROM", "45"))
@@ -2390,9 +2560,13 @@ async def value_scan(client: httpx.AsyncClient, symbol: str, ws: "WindowState", 
                      start_unix: int, window_start: datetime, now_utc: datetime, tf: TF):
     try:
         k = tf.time_scale
-        if ws.value_sent or not ws.open_confirmed or not ws.price_to_beat:
+        if ws.value_sent or not ws.price_to_beat:
             return
         if seconds_passed < VALUE_FROM * k or seconds_passed > tf.seconds - 8 * k:
+            return
+        value_diag["checks"] += 1
+        if not ws.open_confirmed:
+            value_diag["no_open"] += 1
             return
         p_up = model_prob_up(ws.price_to_beat, price, seconds_passed, ws.series, tf.seconds)
         if p_up is None:
@@ -2400,9 +2574,12 @@ async def value_scan(client: httpx.AsyncClient, symbol: str, ws: "WindowState", 
         side = "UP" if p_up >= 0.5 else "DOWN"
         p_side = p_up if side == "UP" else 1.0 - p_up
         if p_side < VALUE_MIN_P:
+            value_diag["p_low"] += 1
             return
         r = ref_info(symbol, side, start_unix)
         if r and not r.get("ok", True):
+            value_diag["ref_block"] += 1
+            value_diag["last_reason"] = f"{symbol} {tf.key}: біржа не підтверджує {side}"
             return
         coin = symbol.replace("USDT", "")
         g = ws.val_gate
@@ -2411,11 +2588,22 @@ async def value_scan(client: httpx.AsyncClient, symbol: str, ws: "WindowState", 
             ws.val_gate, ws.val_gate_ts = (side, ask), time.monotonic()
         else:
             ask = g[1]
-        if ask is None or ask < 0.01 or ask > sig_cfg["v_max_ask"] / 100.0:
+        if ask is None or ask < 0.01:
+            value_diag["no_ask"] += 1
+            return
+        # how cheap was the side the model was sure about? (shows whether the market ever sold it cheaply enough)
+        bk = value_diag["best_ask_when_sure"]
+        key = f"{symbol.replace('USDT', '')}/{tf.key}"
+        if key not in bk or ask < bk[key]["ask"]:
+            bk[key] = {"ask": round(ask, 3), "p": round(p_side, 3), "at": seconds_passed, "side": side}
+        if ask > sig_cfg["v_max_ask"] / 100.0:
+            value_diag["ask_high"] += 1
             return
         edge = p_side - PAPER_MODEL_HAIRCUT - ask - fee_per_share(ask)
         if edge * 100.0 < sig_cfg["v_min_edge"]:
+            value_diag["edge_low"] += 1
             return
+        value_diag["fired"] += 1
         ws.value_sent = True
         lead = (price - ws.price_to_beat) / ws.price_to_beat * 1e4
         entry = {
@@ -3137,6 +3325,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
                 h["final"] = final
                 h["actual"] = actual
                 h["move"] = round(final - open_p, 6)
+                tg_result(h, tf.key)
 
     if (ws.window_start is not None and ws.window_start != window_start
             and ws.early and ws.early.get("side") and ws.price_to_beat and ws.last_price):
@@ -3313,6 +3502,20 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
                 mode = "stat"
         if signal is None and EARLY_ON and seconds_passed >= tf.early_from:
             signal, mode = early_signal(symbol, ws, price, seconds_passed, tf), "early"
+    acc_info = None
+    if signal and mode != "stat":
+        acc_info = acc_cell(tf, seconds_passed, abs(signal.get("lead_bps") or 0.0))
+        if ACC_GATE:
+            if acc_info is None or acc_info["n"] < ACC_MIN_N:
+                acc_diag["no_data"] += 1
+            elif acc_info["wr"] < ACC_MIN_WR:
+                acc_diag["blocked"] += 1
+                acc_diag["last_block"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s: історично {acc_info['wr']}% (n={acc_info['n']}) < {ACC_MIN_WR:g}%"
+                ws.blocked = {"side": signal["side"], "price": 0, "kind": "acc", "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"],
+                              "wr": acc_info["wr"], "n": acc_info["n"], "need": ACC_MIN_WR}
+                return True        # keep watching: a later second / a bigger lead may pass
+            else:
+                acc_diag["passed"] += 1
     if signal and (sig_cfg.get("max_mkt", 0) > 0 or sig_cfg.get("min_mkt", 0) > 0):
         side_g = signal["side"]
         g = ws.mkt_gate
@@ -3321,6 +3524,10 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
             ws.mkt_gate, ws.mkt_gate_ts = (side_g, px_g), time.monotonic()
         else:
             px_g = g[1]
+        if px_g is None:
+            # price of the side unknown: with a range set the signal must NOT slip through unchecked (it used to: fail-open)
+            ws.blocked = {"side": side_g, "price": 0, "kind": "none", "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"]}
+            return True
         if px_g is not None:
             c_g = px_g * 100
             if sig_cfg["max_mkt"] > 0 and c_g > sig_cfg["max_mkt"]:
@@ -3331,6 +3538,9 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
                 return True
     ws.blocked = None
     if signal:
+        gate_px = None
+        if ws.mkt_gate is not None and ws.mkt_gate[0] == signal["side"] and ws.mkt_gate[1] is not None:
+            gate_px = ws.mkt_gate[1]
         ws.signal_sent = True
         entry = {
             **signal,
@@ -3349,6 +3559,10 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         fcx = fc_forecast(symbol, ws, tf, price, seconds_passed, start_unix)
         if fcx and fcx.get("exp") is not None:
             entry["exp_move"], entry["exp_bps"], entry["p_up"] = fcx["exp"], fcx["exp_bps"], fcx["p_up"]
+        if gate_px is not None:
+            entry["gate_price"] = round(gate_px, 3)       # the ask that the range filter actually saw at the decision
+        if acc_info:
+            entry["hist_wr"], entry["hist_n"] = acc_info["wr"], acc_info["n"]     # how often this exact situation was right before
         ws.last_signal = entry
         signal_history.insert(0, entry)
         tg_signal(entry, tf.key)
@@ -3543,7 +3757,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
-                         "build": BUILD_TAG, "make_keys": mk_diag, "pyth": pyth_diag, "telegram": tg_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
+                         "build": BUILD_TAG, "make_keys": mk_diag, "value_diag": value_diag, "acc_gate": acc_diag, "pyth": pyth_diag, "telegram": tg_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
                          "feed_source": ("polybolt" if polybolt_healthy() else ("pyth" if pyth_diag["active"] else ("coinbase" if time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15 else "none"))), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
@@ -3843,7 +4057,7 @@ function render(d,sx){
       const cf=m.signal.mode==="early"?"ранній":(m.signal.mode==="stat"?"⏱ ":"")+(m.signal.confidence*100).toFixed(0)+"%";
       sh=`<span class="bs ${s==="UP"?"bu":"bd"}">${s==="UP"?"ВГОРУ":"ВНИЗ"} ${cf}${sc}${m.signal.model_p!=null?` · P${Math.round(m.signal.model_p*100)}`:""}</span>`;
     }else if(m.blocked){
-      sh=`<span class="bs bw" title="Сигнал готовий, але ціна ${m.blocked.price}¢ поза діапазоном ${m.blocked.lo}–${m.blocked.hi}¢">${m.blocked.price}¢ ${m.blocked.kind==="low"?"< "+m.blocked.lo:"> "+m.blocked.hi}¢ · пропуск</span>`;
+      sh=`<span class="bs bw" title="Сигнал готовий, але ціна ${m.blocked.price}¢ поза діапазоном ${m.blocked.lo}–${m.blocked.hi}¢">${m.blocked.kind==="acc"?("історично "+m.blocked.wr+"% < "+m.blocked.need+"% · чекаю"):m.blocked.kind==="none"?"ціна ринку невідома · чекаю":(m.blocked.price+"¢ "+(m.blocked.kind==="low"?"< "+m.blocked.lo:"> "+m.blocked.hi)+"¢ · пропуск")}</span>`;
     }else if(d.seconds_passed>=d.confirm_at&&m.live_side){
       sh=`<span class="bs bw">${m.live_side} ~${(m.live_confidence*100).toFixed(0)}%${m.model_p_up!=null?` · P${Math.round((m.live_side==="UP"?m.model_p_up:1-m.model_p_up)*100)}`:""}</span>`;
     }else if(d.seconds_passed>=d.confirm_at&&m.live_reason){
@@ -4237,6 +4451,10 @@ async def dashboard(request):
 
 
 async def on_startup():
+    history_load()
+    spawn(supervise("history_save", history_save_loop))
+    if TG_ON:
+        spawn(supervise("tg_poll", tg_poll_loop))
     mk_diag["requested"] = os.getenv("MAKE_KEYS", "").strip().lower() in ("1", "true", "yes")
     mk_diag["private_key_set"] = bool(os.getenv("POLYMARKET_PRIVATE_KEY", "").strip())
     logger.warning(f"MAKE_KEYS startup check: requested={mk_diag['requested']} private_key_set={mk_diag['private_key_set']}")
