@@ -7,6 +7,11 @@ If the Chainlink feed goes stale the coin is paused and the websocket is reconne
 """
 
 import os
+import re
+import gzip
+import hashlib
+import urllib.parse
+import urllib.request
 import time
 import math
 import bisect
@@ -48,7 +53,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-BUILD_TAG = "2026-12-03-r16-accuracy-gate"
+BUILD_TAG = "2026-12-04-r19-tg-state-backup"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -71,6 +76,25 @@ SYM_FROM_CL = {v: k for k, v in CHAINLINK_SYM.items()}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 logger = logging.getLogger(__name__)
+
+
+class _RedactSecrets(logging.Filter):
+    """httpx logs every request URL at INFO, and a Telegram URL contains the bot token: hide it in ALL log lines."""
+    _pat = re.compile(r"(bot)\d{6,}:[A-Za-z0-9_-]{20,}")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            if "bot" in msg and self._pat.search(msg):
+                record.msg = self._pat.sub(r"\1***", msg)
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_RedactSecrets())
 
 
 class WindowState:
@@ -670,7 +694,9 @@ def stat_early_signal(symbol: str, ws: "WindowState", price: float, seconds_pass
 ACC_GATE = os.getenv("ACC_GATE", "on").strip().lower() in ("on", "1", "true", "yes")
 ACC_MIN_WR = float(os.getenv("ACC_MIN_WR", "85"))        # percent: recorded win rate needed for this second + lead size
 ACC_MIN_N = int(os.getenv("ACC_MIN_N", "40"))            # at least this many recorded cases in the cell
-acc_diag = {"on": ACC_GATE, "min_wr": ACC_MIN_WR, "min_n": ACC_MIN_N, "passed": 0, "blocked": 0, "no_data": 0, "last_block": None}
+ACC_MODE = os.getenv("ACC_MODE", "wr").strip().lower()   # "wr": need recorded win rate >= ACC_MIN_WR; "ev": need recorded profit proof
+ACC_MIN_LB = float(os.getenv("ACC_MIN_LB", "0"))         # ev mode: lower bound of recorded result per share, cents, must be >= this
+acc_diag = {"on": ACC_GATE, "mode": ACC_MODE, "min_wr": ACC_MIN_WR, "min_lb": ACC_MIN_LB, "min_n": ACC_MIN_N, "passed": 0, "blocked": 0, "no_data": 0, "last_block": None}
 
 
 def acc_cell(tf: TF, seconds_passed: int, lead_abs: float) -> Optional[dict]:
@@ -1076,18 +1102,22 @@ def history_load() -> None:
         logger.warning(f"history load failed: {e!r}")
 
 
-async def history_save_loop():
+def history_write_now() -> None:
     global _full_log_dirty
+    tmp = HISTORY_LOG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(list(full_log), f, ensure_ascii=False, default=str)
+    os.replace(tmp, HISTORY_LOG_FILE)
+    _full_log_dirty = False
+
+
+async def history_save_loop():
     while True:
         await asyncio.sleep(60)
         if not _full_log_dirty:
             continue
         try:
-            tmp = HISTORY_LOG_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(list(full_log), f, ensure_ascii=False, default=str)
-            os.replace(tmp, HISTORY_LOG_FILE)
-            _full_log_dirty = False
+            history_write_now()
         except Exception as e:
             logger.debug(f"history save failed: {e!r}")
 
@@ -1176,8 +1206,13 @@ async def tg_poll_loop():
                                                    f"Уся історія в пам'яті бота: {len(full_log)} сигналів")
                         elif cmd == "/stats":
                             await tg_send(history_summary())
+                        elif cmd == "/backup":
+                            flush_state()
+                            ok = await state_backup_once(force=True)
+                            await tg_send("🗄 Резервну копію стану збережено і закріплено." if ok else
+                                          "⚠️ Не вдалося зберегти копію: " + str(backup_diag["last_error"]))
                         elif cmd in ("/help", "/start"):
-                            await tg_send("Команди:\n/history — уся історія файлом (CSV)\n/stats — коротка статистика\n"
+                            await tg_send("Команди:\n/history — уся історія файлом (CSV)\n/stats — коротка статистика\n/backup — зберегти копію стану зараз\n"
                                           "Сигнали й результати приходять автоматично.")
         except asyncio.CancelledError:
             raise
@@ -1431,6 +1466,143 @@ async def paper_settle_orphans(client: httpx.AsyncClient, symbol: str, start_uni
             t["status"] = "unresolved"
             live_save()
 
+
+# ====================== State backup in Telegram (survives Render restarts without a paid disk) ======================
+# Render's free plan wipes the disk on every deploy/restart, so statistics, the learned forecast model, settings and history were lost.
+# Every STATE_BACKUP_SEC (and on shutdown) the state files are packed into ONE small gzip file, sent to your Telegram chat and pinned.
+# On start the bot reads the pinned file, and restores the state before anything is loaded.
+STATE_BACKUP_ON = TG_ON and os.getenv("STATE_BACKUP", "true").strip().lower() == "true"
+STATE_BACKUP_SEC = float(os.getenv("STATE_BACKUP_SEC", "600"))
+STATE_BUNDLE_NAME = "bot_state.json.gz"
+backup_diag = {"on": STATE_BACKUP_ON, "restore": None, "sent": 0, "fail": 0, "last_ok": 0.0, "last_error": None, "last_mid": None,
+               "last_hash": None, "size_kb": None}
+
+
+def _state_file_names() -> list:
+    fc = os.getenv("FORECAST_FILE", "forecast.json")
+    return [os.getenv("PAPER_FILE", "paper_state.json"), os.getenv("LIVE_FILE", "live_state.json"),
+            os.getenv("CALIB_FILE", "calib.json"), os.getenv("CALIB_FILE_15", "calib15.json"),
+            fc.replace(".json", "_5m.json"), fc.replace(".json", "_15m.json"),
+            os.getenv("SIGNAL_CFG_FILE", "signal_cfg.json"), os.getenv("HISTORY_LOG_FILE", "signals_log.json")]
+
+
+def _tg_api_get(method: str, params: dict) -> dict:
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/{method}?" + urllib.parse.urlencode(params)
+    with urllib.request.urlopen(url, timeout=15) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def tg_restore_state() -> None:
+    """Runs once at import time, BEFORE the loaders read their files. Never raises."""
+    if not STATE_BACKUP_ON or not TG_CHAT_IDS:
+        return
+    try:
+        info = _tg_api_get("getChat", {"chat_id": TG_CHAT_IDS[0]})
+        pm = (info.get("result") or {}).get("pinned_message") or {}
+        doc = pm.get("document") or {}
+        if doc.get("file_name") != STATE_BUNDLE_NAME:
+            backup_diag["restore"] = "no backup pinned in the chat (first start?)"
+            return
+        backup_diag["last_mid"] = pm.get("message_id")
+        f = _tg_api_get("getFile", {"file_id": doc["file_id"]})
+        path = f["result"]["file_path"]
+        with urllib.request.urlopen(f"https://api.telegram.org/file/bot{TG_TOKEN}/{path}", timeout=30) as r:
+            raw = r.read()
+        bundle = json.loads(gzip.decompress(raw).decode("utf-8"))
+        allowed = set(_state_file_names())
+        n = 0
+        for name, text in (bundle.get("files") or {}).items():
+            if name in allowed and not os.path.exists(name):          # a file that is already there is newer: keep it
+                d = os.path.dirname(name)
+                if d:
+                    os.makedirs(d, exist_ok=True)
+                with open(name, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                n += 1
+        backup_diag["restore"] = f"restored {n} files from backup of {bundle.get('ts')}"
+    except Exception as e:
+        backup_diag["restore"] = _tg_scrub("failed: " + repr(e))[:200]
+
+
+def _state_bundle() -> tuple:
+    files = {}
+    for name in _state_file_names():
+        try:
+            if os.path.exists(name):
+                with open(name, "r", encoding="utf-8") as fh:
+                    files[name] = fh.read()
+        except Exception:
+            pass
+    body = json.dumps({"v": 1, "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": files},
+                      ensure_ascii=False).encode("utf-8")
+    return gzip.compress(body, 6), hashlib.sha1(json.dumps(files, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def flush_state() -> None:
+    """Write every in-memory state to its file (used before a backup and on shutdown)."""
+    for fn in (paper_save, live_save, sig_cfg_save, history_write_now):
+        try:
+            fn()
+        except Exception as e:
+            logger.debug(f"flush {getattr(fn, '__name__', fn)}: {e!r}")
+    for t in TFS.values():
+        for fn in (lambda: calib_save(t, True), lambda: fc_save(t)):
+            try:
+                fn()
+            except Exception as e:
+                logger.debug(f"flush tf: {e!r}")
+
+
+async def state_backup_once(force: bool = False) -> bool:
+    if not STATE_BACKUP_ON:
+        return False
+    try:
+        data, h = _state_bundle()
+        if not force and h == backup_diag["last_hash"]:
+            return True                                             # nothing changed since the last backup
+        chat = TG_CHAT_IDS[0]
+        base = f"https://api.telegram.org/bot{TG_TOKEN}"
+        async with httpx.AsyncClient(timeout=60.0) as c:
+            r = await c.post(f"{base}/sendDocument", data={"chat_id": chat, "disable_notification": "true",
+                                                            "caption": "🗄 резервна копія стану бота (не видаляйте)"},
+                             files={"document": (STATE_BUNDLE_NAME, data, "application/gzip")})
+            if r.status_code != 200:
+                raise RuntimeError(f"sendDocument HTTP {r.status_code}: {r.text[:120]}")
+            mid = r.json()["result"]["message_id"]
+            pr = await c.post(f"{base}/pinChatMessage", json={"chat_id": chat, "message_id": mid, "disable_notification": True})
+            if pr.status_code != 200:
+                raise RuntimeError(f"pinChatMessage HTTP {pr.status_code}: {pr.text[:120]} (in a group the bot must be admin with the pin right)")
+            old = backup_diag["last_mid"]
+            if old and old != mid:
+                await c.post(f"{base}/deleteMessage", json={"chat_id": chat, "message_id": old})   # keep only the latest copy
+            backup_diag.update(last_mid=mid, last_hash=h, last_ok=time.time(), last_error=None, size_kb=round(len(data) / 1024, 1))
+            backup_diag["sent"] += 1
+        return True
+    except Exception as e:
+        backup_diag["fail"] += 1
+        backup_diag["last_error"] = _tg_scrub(repr(e))[:220]
+        return False
+
+
+async def state_backup_loop():
+    await asyncio.sleep(120)
+    while True:
+        try:
+            flush_state()
+            await state_backup_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"state backup loop: {e!r}")
+        await asyncio.sleep(STATE_BACKUP_SEC)
+
+
+async def state_shutdown_backup():
+    flush_state()
+    await state_backup_once(force=True)
+
+
+tg_restore_state()
 
 paper_load()
 
@@ -1885,7 +2057,7 @@ async def calib_settle(client: httpx.AsyncClient, symbol: str, start_unix: int, 
 
 def calib_stats(tf: Optional[TF] = None) -> dict:
     tf = tf or TF5
-    acc = {thr: {cp: [0, 0, 0, 0.0, 0.0] for cp in tf.cps} for thr in CALIB_THRS}   # n, wins, n_ask, sum_ask, sum_pnl
+    acc = {thr: {cp: [0, 0, 0, 0.0, 0.0, 0] for cp in tf.cps} for thr in CALIB_THRS}   # n, wins, n_ask, sum_ask, sum_pnl, wins_ask
     for coin, cp, lead, up, win, ask, mom, ts in tf.calib:
         if cp not in acc[0.0]:
             continue
@@ -1897,18 +2069,22 @@ def calib_stats(tf: Optional[TF] = None) -> dict:
                 if ask is not None and 0 < ask < 1:
                     a[2] += 1
                     a[3] += ask
+                    a[5] += 1 if win else 0
                     a[4] += (1.0 if win else 0.0) - ask - fee_per_share(ask)
     out = {}
     for thr in CALIB_THRS:
         rows = []
         for cp in tf.cps:
-            n, w, na, sa, sp = acc[thr][cp]
+            n, w, na, sa, sp, wa = acc[thr][cp]
+            # n / WR / price / PnL all describe the same cases: those where a buy price below 100c existed. (WR used to be
+            # counted over ALL cases while price and PnL only over the tradable ones, so one row could contradict itself.)
             rows.append({
-                "cp": cp, "n": n,
-                "wr": round(w / n * 100, 1) if n else None,
+                "cp": cp, "n": na,
+                "wr": round(wa / na * 100, 1) if na else None,
                 "ask": round(sa / na * 100, 1) if na else None,
                 "pnl": round(sp / na * 100, 2) if na else None,
-                "n_ask": na,
+                "n_ask": na, "n_all": n,
+                "wr_all": round(w / n * 100, 1) if n else None,
             })
         out[str(int(thr))] = rows
     return out
@@ -3508,11 +3684,17 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         if ACC_GATE:
             if acc_info is None or acc_info["n"] < ACC_MIN_N:
                 acc_diag["no_data"] += 1
-            elif acc_info["wr"] < ACC_MIN_WR:
+            elif (acc_info["lb"] < ACC_MIN_LB) if ACC_MODE == "ev" else (acc_info["wr"] < ACC_MIN_WR):
                 acc_diag["blocked"] += 1
-                acc_diag["last_block"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s: історично {acc_info['wr']}% (n={acc_info['n']}) < {ACC_MIN_WR:g}%"
+                if ACC_MODE == "ev":
+                    why = f"запис. результат {acc_info['pnl']:+g}¢ (нижня межа {acc_info['lb']:+g}¢, n={acc_info['n']}) < {ACC_MIN_LB:g}¢"
+                    ui = {"wr": acc_info["lb"], "need": ACC_MIN_LB, "unit": "¢"}
+                else:
+                    why = f"історично {acc_info['wr']}% (n={acc_info['n']}) < {ACC_MIN_WR:g}%"
+                    ui = {"wr": acc_info["wr"], "need": ACC_MIN_WR, "unit": "%"}
+                acc_diag["last_block"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s: {why}"
                 ws.blocked = {"side": signal["side"], "price": 0, "kind": "acc", "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"],
-                              "wr": acc_info["wr"], "n": acc_info["n"], "need": ACC_MIN_WR}
+                              "n": acc_info["n"], "mode": ACC_MODE, **ui}
                 return True        # keep watching: a later second / a bigger lead may pass
             else:
                 acc_diag["passed"] += 1
@@ -3757,7 +3939,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
-                         "build": BUILD_TAG, "make_keys": mk_diag, "value_diag": value_diag, "acc_gate": acc_diag, "pyth": pyth_diag, "telegram": tg_diag, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
+                         "build": BUILD_TAG, "forecast": {k: {"mode": t.fc_info.get("mode", "prior"), "n": len(t.fc_train), "w": {a: round(b, 3) for a, b in t.fc_w.items()}} for k, t in TFS.items()}, "make_keys": mk_diag, "value_diag": value_diag, "acc_gate": acc_diag, "pyth": pyth_diag, "telegram": tg_diag, "state_backup": {k: v for k, v in backup_diag.items() if k != "last_hash"}, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
                          "feed_source": ("polybolt" if polybolt_healthy() else ("pyth" if pyth_diag["active"] else ("coinbase" if time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15 else "none"))), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
@@ -4057,7 +4239,7 @@ function render(d,sx){
       const cf=m.signal.mode==="early"?"ранній":(m.signal.mode==="stat"?"⏱ ":"")+(m.signal.confidence*100).toFixed(0)+"%";
       sh=`<span class="bs ${s==="UP"?"bu":"bd"}">${s==="UP"?"ВГОРУ":"ВНИЗ"} ${cf}${sc}${m.signal.model_p!=null?` · P${Math.round(m.signal.model_p*100)}`:""}</span>`;
     }else if(m.blocked){
-      sh=`<span class="bs bw" title="Сигнал готовий, але ціна ${m.blocked.price}¢ поза діапазоном ${m.blocked.lo}–${m.blocked.hi}¢">${m.blocked.kind==="acc"?("історично "+m.blocked.wr+"% < "+m.blocked.need+"% · чекаю"):m.blocked.kind==="none"?"ціна ринку невідома · чекаю":(m.blocked.price+"¢ "+(m.blocked.kind==="low"?"< "+m.blocked.lo:"> "+m.blocked.hi)+"¢ · пропуск")}</span>`;
+      sh=`<span class="bs bw" title="Сигнал готовий, але ціна ${m.blocked.price}¢ поза діапазоном ${m.blocked.lo}–${m.blocked.hi}¢">${m.blocked.kind==="acc"?((m.blocked.mode==="ev"?"немає доказу прибутку ":"історично ")+m.blocked.wr+(m.blocked.unit||"%")+" < "+m.blocked.need+(m.blocked.unit||"%")+" · чекаю"):m.blocked.kind==="none"?"ціна ринку невідома · чекаю":(m.blocked.price+"¢ "+(m.blocked.kind==="low"?"< "+m.blocked.lo:"> "+m.blocked.hi)+"¢ · пропуск")}</span>`;
     }else if(d.seconds_passed>=d.confirm_at&&m.live_side){
       sh=`<span class="bs bw">${m.live_side} ~${(m.live_confidence*100).toFixed(0)}%${m.model_p_up!=null?` · P${Math.round((m.live_side==="UP"?m.model_p_up:1-m.model_p_up)*100)}`:""}</span>`;
     }else if(d.seconds_passed>=d.confirm_at&&m.live_reason){
@@ -4439,7 +4621,7 @@ _PANELS = r"""<div class="top" id="top@@"></div>
   <div class="pt"><span>Де є реальна перевага</span><span id="calN@@"></span></div>
   <div class="ctabs" id="calThr@@"><button data-t="0">всі</button><button data-t="3">≥3 bps</button><button data-t="6">≥6 bps</button><button data-t="10">≥10 bps</button></div>
   <div id="calBody@@" style="font-size:.78rem"></div>
-  <div style="font-size:.68rem;color:var(--muted);line-height:1.45;margin-top:8px">Рядок = секунда вікна. <b>WR</b> = як часто сторона, що вела на той момент, справді виграла вікно. <b>Ціна</b> = середня ціна покупки цієї сторони на Polymarket. <b>PnL</b> = середній реальний результат однієї акції після комісії (у центах). Це підрахунок записаних фактів, не прогноз. Надійно, коли в рядку ≥30 випадків.</div>
+  <div style="font-size:.68rem;color:var(--muted);line-height:1.45;margin-top:8px">Рядок = секунда вікна. <b>WR</b> = як часто сторона, що вела на той момент, справді виграла вікно. <b>Ціна</b> = середня ціна покупки цієї сторони на Polymarket. <b>PnL</b> = середній реальний результат однієї акції після комісії (у центах). Усі колонки рахуються по тих самих випадках, де була ціна покупки нижче 100¢. Це підрахунок записаних фактів, не прогноз. Надійно, коли в рядку ≥30 випадків.</div>
 </div>
 """
 HTML_PAGE = (HTML_PAGE.replace("<!--P5-->", _PANELS.replace("@@", "").replace("@T@", "5m"))
@@ -4455,6 +4637,8 @@ async def on_startup():
     spawn(supervise("history_save", history_save_loop))
     if TG_ON:
         spawn(supervise("tg_poll", tg_poll_loop))
+    if STATE_BACKUP_ON:
+        spawn(supervise("state_backup", state_backup_loop))
     mk_diag["requested"] = os.getenv("MAKE_KEYS", "").strip().lower() in ("1", "true", "yes")
     mk_diag["private_key_set"] = bool(os.getenv("POLYMARKET_PRIVATE_KEY", "").strip())
     logger.warning(f"MAKE_KEYS startup check: requested={mk_diag['requested']} private_key_set={mk_diag['private_key_set']}")
@@ -4639,6 +4823,10 @@ from contextlib import asynccontextmanager
 async def _lifespan(_app):
     await on_startup()
     yield
+    try:                                       # on a redeploy Render sends SIGTERM: save the freshest state to Telegram first
+        await asyncio.wait_for(state_shutdown_backup(), timeout=20)
+    except Exception:
+        pass
 
 
 app = Starlette(
