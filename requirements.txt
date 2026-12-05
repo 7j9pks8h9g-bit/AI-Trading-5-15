@@ -1,4 +1,7 @@
-httpx
-websockets
+httpx>=0.27.0
+numpy>=1.24.0
+python-telegram-bot>=20.0
+aiohttp>=3.9.0
+websockets>=12.0
 starlette>=0.37
-uvicorn
+uvicorn>=0.23.0
