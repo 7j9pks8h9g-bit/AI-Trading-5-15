@@ -1,8 +1,4 @@
-httpx>=0.27.0
-numpy>=1.24.0
-pandas>=2.0.0
-lightgbm>=4.0.0
-scikit-learn>=1.3.0
-python-telegram-bot>=20.0
-aiohttp>=3.9.0
-websockets>=12.0
+httpx
+websockets
+starlette>=0.37
+uvicorn
