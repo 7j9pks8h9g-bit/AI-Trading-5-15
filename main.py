@@ -53,7 +53,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-BUILD_TAG = "2026-12-07-r22-coin-accuracy-gate"
+BUILD_TAG = "2026-12-07-r22-smart-layer"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -492,7 +492,16 @@ def ref_handle(raw) -> bool:
     """Parse one Coinbase ticker message. Returns True if a price was stored."""
     try:
         msg = json.loads(raw)
-        if not isinstance(msg, dict) or msg.get("type") != "ticker":
+        if not isinstance(msg, dict):
+            return False
+        if msg.get("type") == "match":
+            # real trade: "side" is the MAKER side, so a maker sell = the taker bought
+            sym_m = _REF_REV.get(msg.get("product_id"))
+            if sym_m:
+                vf_add(sym_m, time.time(), float(msg["size"]), float(msg["price"]), msg.get("side") == "sell", "matches")
+                return True
+            return False
+        if msg.get("type") != "ticker":
             return False
         sym = _REF_REV.get(msg.get("product_id"))
         px = float(msg.get("price"))
@@ -501,6 +510,12 @@ def ref_handle(raw) -> bool:
     except Exception:
         return False
     now = time.time()
+    try:
+        # fallback for volume: the ticker carries the last trade (taker side) when the matches channel is silent
+        if msg.get("last_size") and now - vf_diag["last_match"].get(sym, 0.0) > 30.0:
+            vf_add(sym, now, float(msg["last_size"]), px, msg.get("side") == "buy", "ticker")
+    except Exception:
+        pass
     ref_diag["msgs"] += 1
     ref_diag["last_msg"] = now
     if CB_FALLBACK and not pb_fresh(sym):
@@ -525,7 +540,7 @@ def ref_handle(raw) -> bool:
 
 async def ref_session():
     async with websockets.connect(REF_WS_URL, ping_interval=20, close_timeout=5, open_timeout=10) as ws:
-        await ws.send(json.dumps({"type": "subscribe", "product_ids": list(REF_PRODUCTS.values()), "channels": ["ticker"]}))
+        await ws.send(json.dumps({"type": "subscribe", "product_ids": list(REF_PRODUCTS.values()), "channels": ["ticker", "matches"]}))
         ref_diag["connected"] = True
         ref_diag["error"] = None
         last = time.monotonic()
@@ -630,18 +645,14 @@ STAT_BANDS = (10.0, 15.0, 20.0, 30.0)                                # lead band
 _edge_tab: Dict[str, tuple] = {}
 
 
-def _edge_table(tf: TF, symbol: str) -> dict:
-    """Per-coin {(checkpoint second, lead band): stats}; never mix one coin's history into another's gate."""
-    coin = str(symbol).replace("USDT", "").upper()
-    cache_key = f"{tf.key}:{coin}"
+def _edge_table(tf: TF) -> dict:
+    """{(checkpoint second, lead band): stats} built from the recorded calibration samples (cached for 20 s)."""
     now = time.time()
-    c = _edge_tab.get(cache_key)
+    c = _edge_tab.get(tf.key)
     if c and now - c[0] < 20.0:
         return c[1]
     acc: Dict[tuple, list] = {}
-    for sample_coin, cp, lead, _up, win, ask, _mom, _ts in tf.calib:
-        if str(sample_coin).upper() != coin:
-            continue
+    for _coin, cp, lead, _up, win, ask, _mom, _ts in tf.calib:
         a = abs(lead)
         band = None
         for b in STAT_BANDS:
@@ -660,7 +671,7 @@ def _edge_table(tf: TF, symbol: str) -> dict:
         mean = sm / n
         se = math.sqrt(max(sq / n - mean * mean, 0.0) / n)
         tab[k] = {"n": n, "pnl": round(mean * 100, 2), "lb": round((mean - STAT_EARLY_Z * se) * 100, 2), "wr": round(w / n * 100, 1)}
-    _edge_tab[cache_key] = (now, tab)
+    _edge_tab[tf.key] = (now, tab)
     return tab
 
 
@@ -680,7 +691,7 @@ def stat_early_signal(symbol: str, ws: "WindowState", price: float, seconds_pass
         for b in STAT_BANDS:
             if lead >= b * tf.lead_scale:
                 band = b
-        cell = _edge_table(tf, symbol).get((cp, band)) if band is not None else None
+        cell = _edge_table(tf).get((cp, band)) if band is not None else None
         if not cell or cell["n"] < STAT_EARLY_MIN_N or cell["lb"] < STAT_EARLY_MIN_PNL:
             return None
         r = ref_info(symbol, sig["side"], int(ws.window_start.timestamp()))
@@ -700,12 +711,10 @@ ACC_MIN_WR = float(os.getenv("ACC_MIN_WR", "85"))        # percent: recorded win
 ACC_MIN_N = int(os.getenv("ACC_MIN_N", "40"))            # at least this many recorded cases in the cell
 ACC_MODE = os.getenv("ACC_MODE", "wr").strip().lower()   # "wr": need recorded win rate >= ACC_MIN_WR; "ev": need recorded profit proof
 ACC_MIN_LB = float(os.getenv("ACC_MIN_LB", "0"))         # ev mode: lower bound of recorded result per share, cents, must be >= this
-ACC_FAIL_CLOSED = os.getenv("ACC_FAIL_CLOSED", "true").strip().lower() in ("1", "true", "yes", "on")
-acc_diag = {"on": ACC_GATE, "mode": ACC_MODE, "min_wr": ACC_MIN_WR, "min_lb": ACC_MIN_LB, "min_n": ACC_MIN_N,
-            "per_coin": True, "fail_closed": ACC_FAIL_CLOSED, "passed": 0, "blocked": 0, "no_data": 0, "last_block": None}
+acc_diag = {"on": ACC_GATE, "mode": ACC_MODE, "min_wr": ACC_MIN_WR, "min_lb": ACC_MIN_LB, "min_n": ACC_MIN_N, "passed": 0, "blocked": 0, "no_data": 0, "last_block": None}
 
 
-def acc_cell(tf: TF, symbol: str, seconds_passed: int, lead_abs: float) -> Optional[dict]:
+def acc_cell(tf: TF, seconds_passed: int, lead_abs: float) -> Optional[dict]:
     """Recorded stats {n, wr, pnl, lb} for the checkpoint at/below this second and the lead band; None if unknown."""
     try:
         cps = [c for c in tf.cps if c <= seconds_passed]
@@ -717,7 +726,7 @@ def acc_cell(tf: TF, symbol: str, seconds_passed: int, lead_abs: float) -> Optio
                 band = b
         if band is None:
             return None
-        return _edge_table(tf, symbol).get((cps[-1], band))
+        return _edge_table(tf).get((cps[-1], band))
     except Exception:
         return None
 
@@ -1008,6 +1017,13 @@ def tg_signal(entry: dict, tf_key: str) -> None:
             lines.append(f"Ціна {px:,.4f}".rstrip("0").rstrip(".") + f" · open {op:,.4f}".rstrip("0").rstrip("."))
         if entry.get("hist_wr") is not None:
             lines.append(f"Історично в такій ситуації: {entry['hist_wr']}% (n={entry.get('hist_n')})")
+        pc_ = entry.get("pc") or {}
+        if pc_.get("avg") is not None:
+            lines.append(f"Ціна входу ≈{pc_['avg'] * 100:.0f}¢ (спред {pc_.get('spread_c')}¢, комісія {pc_.get('fee_c')}¢) · очікуваний прибуток {pc_.get('ev_c')}¢"
+                         + (f" · вигідна до {pc_['max_px'] * 100:.0f}¢" if pc_.get("max_px") else ""))
+        ft_ = entry.get("feat") or {}
+        if "vf_imb" in ft_:
+            lines.append(f"Об'єм (нетто за наш бік): {ft_['vf_imb'] * 100:+.0f}%" + (f" · великі {ft_['vf_big_net'] * 100:+.0f}%" if "vf_big_net" in ft_ else ""))
         if value:
             lines.append(f"Ринок продає за {float(entry.get('mkt_price') or 0) * 100:.0f}¢ · edge {entry.get('edge')}%")
         lines.append(f"Секунда вікна: {entry.get('fired_at')}")
@@ -1135,9 +1151,10 @@ def history_csv() -> bytes:
             "price", "open", "result", "actual", "move", "final"]
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(cols)
+    w.writerow(cols + ["f_" + k for k in LEARN_FEAT_KEYS])
     for h in full_log:
-        w.writerow([h.get(c, "") for c in cols])
+        ft = h.get("feat") if isinstance(h.get("feat"), dict) else {}
+        w.writerow([h.get(c, "") for c in cols] + [ft.get(k, "") for k in LEARN_FEAT_KEYS])
     return buf.getvalue().encode("utf-8-sig")
 
 
@@ -1179,6 +1196,9 @@ def tg_result(h: dict, tf_key: str) -> None:
         mv = h.get("move")
         text = (f"{'✅' if ok else '❌'} {h.get('symbol', '?')} {'▲' if up else '▼'} · {tf_key} · "
                 f"{'виграш' if ok else 'програш'}" + (f" · рух {float(mv):+g}" if mv is not None else ""))
+        fl = feat_line(h.get("feat") or {})
+        if fl:
+            text += "\n" + fl
         spawn(tg_send(text))
     except Exception as e:
         logger.debug(f"tg_result: {e}")
@@ -1214,13 +1234,27 @@ async def tg_poll_loop():
                             await tg_send(history_summary())
                         elif cmd == "/shadow":
                             await tg_send(nt_report_text())
+                        elif cmd == "/learn":
+                            await tg_send(learn_report_text())
+                        elif cmd == "/filters":
+                            await tg_send(sm_report_text())
+                        elif cmd == "/pause":
+                            try:
+                                mins = float(text.split()[1]) if len(text.split()) > 1 else 30.0
+                            except Exception:
+                                mins = 30.0
+                            news_manual["until"] = time.time() + max(1.0, min(mins, 720.0)) * 60
+                            await tg_send(f"⏸ Нові сигнали на паузі {max(1.0, min(mins, 720.0)):g} хв (новини). /resume — зняти.")
+                        elif cmd == "/resume":
+                            news_manual["until"] = 0.0
+                            await tg_send("▶️ Пауза знята.")
                         elif cmd == "/backup":
                             flush_state()
                             ok = await state_backup_once(force=True)
                             await tg_send("🗄 Резервну копію стану збережено і закріплено." if ok else
                                           "⚠️ Не вдалося зберегти копію: " + str(backup_diag["last_error"]))
                         elif cmd in ("/help", "/start"):
-                            await tg_send("Команди:\n/history — уся історія файлом (CSV)\n/stats — коротка статистика\n/backup — зберегти копію стану зараз\n/shadow — що дали б шари NO TRADE\n"
+                            await tg_send("Команди:\n/history — уся історія файлом (CSV)\n/stats — коротка статистика\n/backup — зберегти копію стану зараз\n/shadow — що дали б шари NO TRADE\n/filters — розумні фільтри (розворот, об'єм, новини, ціна)\n/learn — звіт самонавчання\n/pause [хв] — пауза на новини, /resume — зняти\n"
                                           "Сигнали й результати приходять автоматично.")
         except asyncio.CancelledError:
             raise
@@ -1300,6 +1334,10 @@ def _paper_open_w(w: dict, client: httpx.AsyncClient, coin: str, side: str, star
             paper_skip(w, coin, side, start_unix, f"ціна {best*100:.0f}¢ вища за макс. {w['max_price']}¢")
             return
         ctx = ctx or {}
+        pcm = ctx.get("pc_max")
+        if pcm is not None and best > pcm + 1e-9:
+            paper_skip(w, coin, side, start_unix, f"ціна {best*100:.0f}¢ вища за вигідну {pcm*100:.0f}¢ (комісія + спред)")
+            return
         why = _smart_skip_reason(w, ctx)
         if why:
             paper_skip(w, coin, side, start_unix, why)
@@ -1350,6 +1388,9 @@ def _paper_open_w(w: dict, client: httpx.AsyncClient, coin: str, side: str, star
             paper_skip(w, coin, side, start_unix, f"замало ліквідності для повної ставки ${stake:.2f} (можна лише ${cost:.2f})")
             return
         avg = cost / shares
+        if pcm is not None and avg > pcm + 0.005:
+            paper_skip(w, coin, side, start_unix, f"середня ціна входу {avg*100:.1f}¢ вища за вигідну {pcm*100:.0f}¢")
+            return
         fee = shares * PAPER_FEE_RATE * (avg * (1 - avg)) ** 2
         total = cost + fee
         if fixed and total > w["balance"] + 1e-9:
@@ -1370,6 +1411,7 @@ def _paper_open_w(w: dict, client: httpx.AsyncClient, coin: str, side: str, star
             "cost": round(cost, 2),
             "fee": round(fee, 4),
             "model_p": (round(p_model, 3) if p_model is not None else None),
+            "pc_max": pcm,
             "edge": (round((p_eff - (avg + fee_per_share(avg))) * 100, 1) if p_eff is not None else None),
             "status": "open",
             "ind": _ind_summary(ctx),
@@ -1491,7 +1533,8 @@ def _state_file_names() -> list:
     return [os.getenv("PAPER_FILE", "paper_state.json"), os.getenv("LIVE_FILE", "live_state.json"),
             os.getenv("CALIB_FILE", "calib.json"), os.getenv("CALIB_FILE_15", "calib15.json"),
             fc.replace(".json", "_5m.json"), fc.replace(".json", "_15m.json"),
-            os.getenv("SIGNAL_CFG_FILE", "signal_cfg.json"), os.getenv("HISTORY_LOG_FILE", "signals_log.json")]
+            os.getenv("SIGNAL_CFG_FILE", "signal_cfg.json"), os.getenv("HISTORY_LOG_FILE", "signals_log.json"),
+            os.getenv("LEARN_FILE", "learn_state.json")]
 
 
 def _tg_api_get(method: str, params: dict) -> dict:
@@ -1548,7 +1591,7 @@ def _state_bundle() -> tuple:
 
 def flush_state() -> None:
     """Write every in-memory state to its file (used before a backup and on shutdown)."""
-    for fn in (paper_save, live_save, sig_cfg_save, history_write_now):
+    for fn in (paper_save, live_save, sig_cfg_save, history_write_now, learn_save):
         try:
             fn()
         except Exception as e:
@@ -1826,7 +1869,8 @@ async def live_buy(client: httpx.AsyncClient, coin: str, side: str, start_unix: 
             _live_skip(coin, side, start_unix, "замало ліквідності на повну ставку")
             return
         avg = cost / shares
-        limit = min(paper.get("max_price", 99) / 100.0, ((ptrade or {}).get("entry") or avg) + LIVE_MAX_SLIPPAGE, 0.97)
+        limit = min(paper.get("max_price", 99) / 100.0, ((ptrade or {}).get("entry") or avg) + LIVE_MAX_SLIPPAGE, 0.97,
+                    (ptrade or {}).get("pc_max") or 1.0)
         if avg > limit + 1e-9:
             _live_skip(coin, side, start_unix, f"ціна {avg*100:.0f}¢ вища за ліміт {limit*100:.0f}¢")
             return
@@ -3747,6 +3791,769 @@ async def lgb_shadow_loop():
         await asyncio.to_thread(lgb_shadow_once)
 
 
+# ====================== SMART LAYER (r22): reversal, volume, news, self-learning, entry price ======================
+# Five checks that run for every confirm / early / stat signal right before it is released (after the NO TRADE engine):
+#   rev   - did the price already start moving against the forecast just before the entry?
+#   vol   - real buy/sell volume (Coinbase trades + Polymarket trades) and the pressure of the large participants
+#   news  - strong news / sharp volatility jump (statistical detector + optional calendar + manual /pause)
+#   price - is the contract price worth it after fee, spread and slippage? (max acceptable price is computed)
+#   learn - indicators before every trade are recorded; rules found on old data are re-checked on NEW data
+# Every check fails OPEN (no data = no block). Which layers really block: SM_ENFORCE (default rev,vol,news,price).
+# The self-learning layer only RECORDS and REPORTS by default; it blocks only with LEARN_ENFORCE=true and only rules that
+# were confirmed on new data in consecutive checks.
+SM_ENFORCE = {x.strip() for x in os.getenv("SM_ENFORCE", "rev,vol,news,price").split(",") if x.strip()}
+LEARN_ENFORCE = os.getenv("LEARN_ENFORCE", "false").strip().lower() == "true"
+if LEARN_ENFORCE:
+    SM_ENFORCE.add("learn")
+SM_LAYERS = ("rev", "vol", "news", "price", "learn")
+sm_diag = {"enforce": sorted(SM_ENFORCE), "evaluated": 0, "would_block": {k: 0 for k in SM_LAYERS},
+           "blocked": {k: 0 for k in SM_LAYERS}, "last_block": None}
+
+
+def _fnum(x, nd: int = 3):
+    try:
+        v = float(x)
+        return round(v, nd) if math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+# ---------- 1. Reversal filter ----------
+REV_ON = os.getenv("REV_FILTER", "true").strip().lower() == "true"
+REV_LOOKBACK_SEC = float(os.getenv("REV_LOOKBACK_SEC", "8"))     # look this far back for a move against the forecast
+REV_MOM_BPS = float(os.getenv("REV_MOM_BPS", "1.5"))             # minimum move against the side (bps); raised for volatile coins
+REV_RETRACE = float(os.getenv("REV_RETRACE", "0.35"))            # share of the recent best lead that may be given back
+REV_MIN_PEAK_BPS = float(os.getenv("REV_MIN_PEAK_BPS", "4"))     # (5m scale) the recent peak must be at least this to judge a pullback
+REV_PEAK_AGE_SEC = float(os.getenv("REV_PEAK_AGE_SEC", "45"))    # (5m scale) only peaks this recent count
+REV_REF_BPS = float(os.getenv("REV_REF_BPS", "2.0"))             # exchange (Coinbase) move against the side over 10 s
+
+
+def rev_check(symbol: str, ws, side: str, price: float, seconds_passed: float, start_unix: int, tf: TF) -> dict:
+    out = {"block": False, "why": "", "mom": None, "retrace": None, "ref_mom": None, "lead": None}
+    try:
+        if not REV_ON or not ws.price_to_beat:
+            return out
+        sgn = 1.0 if side == "UP" else -1.0
+        open_px = ws.price_to_beat
+        cur = sgn * (price - open_px) / open_px * 1e4
+        out["lead"] = round(cur, 2)
+        why = []
+        if cur <= 0:
+            why.append("ціна вже по інший бік open")
+        h = cl_hist.get(symbol)
+        if h and len(h) > 3 and time.time() - h[-1][0] <= 6.0:
+            target = h[-1][0] - REV_LOOKBACK_SEC
+            p0 = next((p for t, p in reversed(h) if t <= target), None)
+            if p0 and p0 > 0:
+                mom = sgn * (h[-1][1] / p0 - 1.0) * 1e4
+                out["mom"] = round(mom, 2)
+                thr = REV_MOM_BPS
+                typ = (vol_state.get(symbol) or {}).get("typ_bps")
+                if typ:
+                    thr = max(thr, 0.6 * typ * math.sqrt(REV_LOOKBACK_SEC / VOL_SHORT_SEC))
+                if mom < -thr:
+                    why.append(f"рух проти прогнозу {mom:+.1f} bps за {REV_LOOKBACK_SEC:g} с (поріг {thr:.1f})")
+        age = REV_PEAK_AGE_SEC * tf.time_scale
+        peak = cur
+        for t, p in ws.series:
+            if t >= seconds_passed - age:
+                peak = max(peak, sgn * (p - open_px) / open_px * 1e4)
+        if peak >= REV_MIN_PEAK_BPS * tf.lead_scale and cur < peak:
+            ret = (peak - cur) / peak
+            out["retrace"] = round(ret, 2)
+            if ret >= REV_RETRACE:
+                why.append(f"відкат {ret * 100:.0f}% від піку {peak:.1f} bps")
+        r = ref_info(symbol, side, start_unix)
+        if r and r.get("mom10_bps") is not None:
+            rm = sgn * r["mom10_bps"]
+            out["ref_mom"] = round(rm, 2)
+            if rm < -REV_REF_BPS:
+                why.append(f"біржа {rm:+.1f} bps за 10 с проти сигналу")
+        if why:
+            out["block"], out["why"] = True, "розворот: " + "; ".join(why)
+    except Exception as e:
+        logger.debug(f"rev_check: {e!r}")
+    return out
+
+
+# ---------- 2. Volume analysis ----------
+VF_ON = os.getenv("VOLUME_FILTER", "true").strip().lower() == "true"
+VF_WINDOW_SEC = float(os.getenv("VF_WINDOW_SEC", "60"))
+VF_MIN_TRADES = int(os.getenv("VF_MIN_TRADES", "8"))             # fewer trades in the window = no conclusion
+VF_MAX_AGAINST = float(os.getenv("VF_MAX_AGAINST", "0.25"))      # block if (buy-sell)/(buy+sell) in OUR direction is below -this
+VF_WHALE_AGAINST = float(os.getenv("VF_WHALE_AGAINST", "0.5"))   # block if large trades are this one-sided against us
+VF_BIG_PCTL = float(os.getenv("VF_BIG_PCTL", "0.95"))            # a trade is "large" above this percentile of the coin's own recent trades
+VF_BIG_MIN_SAMPLES = int(os.getenv("VF_BIG_MIN_SAMPLES", "200"))
+VF_MIN_BIG_N = int(os.getenv("VF_MIN_BIG_N", "2"))
+PM_FLOW_ON = os.getenv("PM_FLOW", "true").strip().lower() == "true"
+VF_PM_MIN_USD = float(os.getenv("VF_PM_MIN_USD", "150"))
+VF_PM_MIN_SHARE = float(os.getenv("VF_PM_MIN_SHARE", "0.30"))
+VF_PM_BIG_USD = float(os.getenv("VF_PM_BIG_USD", "100"))
+vf_trades: Dict[str, deque] = {s_: deque(maxlen=8000) for s_ in SYMBOLS}      # (ts, usd, taker_buy)
+vf_sizes: Dict[str, deque] = {s_: deque(maxlen=3000) for s_ in SYMBOLS}       # trade sizes in USD (for the "large" threshold)
+_vf_thr_cache: Dict[str, tuple] = {}
+vf_diag = {"trades": 0, "from_matches": 0, "from_ticker": 0, "last": 0.0, "last_match": {}, "pm_fetch": 0, "pm_fail": 0}
+_pmf_cache: Dict[tuple, tuple] = {}
+
+
+def vf_add(sym: str, ts: float, size: float, px: float, taker_buy: bool, src: str) -> None:
+    if sym not in vf_trades or size <= 0 or px <= 0:
+        return
+    usd = size * px
+    vf_trades[sym].append((ts, usd, taker_buy))
+    vf_sizes[sym].append(usd)
+    vf_diag["trades"] += 1
+    vf_diag["last"] = ts
+    vf_diag["from_" + src] += 1
+    if src == "matches":
+        vf_diag["last_match"][sym] = ts
+
+
+def vf_big_thr(sym: str) -> Optional[float]:
+    c = _vf_thr_cache.get(sym)
+    if c and time.time() - c[0] < 60.0:
+        return c[1]
+    sz = sorted(vf_sizes.get(sym) or ())
+    thr = sz[min(len(sz) - 1, int(len(sz) * VF_BIG_PCTL))] if len(sz) >= VF_BIG_MIN_SAMPLES else None
+    _vf_thr_cache[sym] = (time.time(), thr)
+    return thr
+
+
+def vf_stats(sym: str, window: Optional[float] = None) -> Optional[dict]:
+    dq = vf_trades.get(sym)
+    if not dq or time.time() - dq[-1][0] > 20.0:
+        return None
+    cut = time.time() - (window or VF_WINDOW_SEC)
+    thr = vf_big_thr(sym)
+    buy = sell = bb = bs = 0.0
+    n = nb = 0
+    for ts, usd, tb in reversed(dq):
+        if ts < cut:
+            break
+        n += 1
+        if tb:
+            buy += usd
+        else:
+            sell += usd
+        if thr and usd >= thr:
+            nb += 1
+            if tb:
+                bb += usd
+            else:
+                bs += usd
+    tot = buy + sell
+    if n == 0 or tot <= 0:
+        return None
+    return {"n": n, "usd": round(tot), "buy": round(buy), "sell": round(sell), "imb": (buy - sell) / tot,
+            "big_n": nb, "big_buy": round(bb), "big_sell": round(bs),
+            "big_net": ((bb - bs) / (bb + bs)) if (bb + bs) > 0 else None, "big_thr": None if thr is None else round(thr)}
+
+
+async def pm_flow_full(client: httpx.AsyncClient, coin: str, side: str, start_unix: int, tf: TF) -> Optional[dict]:
+    """Polymarket trades of this market: BUY and SELL, both outcomes. Pressure towards our side =
+    (buy our token + sell the other token) against (buy the other + sell ours); the same for trades >= VF_PM_BIG_USD."""
+    key = (tf.key, coin, start_unix)
+    c = _pmf_cache.get(key)
+    if c and time.monotonic() - c[0] < 5.0:
+        tal = c[1]
+    else:
+        tal = None
+        try:
+            vf_diag["pm_fetch"] += 1
+            meta = await paper_market_meta(client, f"{coin.lower()}-updown-{tf.key}-{start_unix}")
+            if meta and meta[0]:
+                cid, tmap = meta
+                r = await client.get("https://data-api.polymarket.com/v2/trades",
+                                     params={"condition": cid, "limit": 500, "taker_only": "false"}, timeout=5.0)
+                if r.status_code == 200:
+                    body = r.json()
+                    rows = body.get("data") if isinstance(body, dict) else body
+                    if isinstance(rows, list):
+                        now = time.time()
+                        tal = {k: 0.0 for k in ("bu", "su", "bd", "sd", "Bu", "Su", "Bd", "Sd")}
+                        for t in rows:
+                            if not isinstance(t, dict):
+                                continue
+                            sd_ = str(t.get("side", "")).upper()
+                            if sd_ not in ("BUY", "SELL"):
+                                continue
+                            ts = _to_ts(t.get("timestamp") or t.get("created_at") or t.get("createdAt"))
+                            if not ts or now - ts > FLOW_WINDOW_SEC:
+                                continue
+                            oc = t.get("outcome")
+                            if oc not in ("Up", "Down"):
+                                oc = tmap.get(str(t.get("token_id") or t.get("asset") or t.get("assetId") or t.get("asset_id") or ""))
+                            if oc not in ("Up", "Down"):
+                                continue
+                            try:
+                                usd = float(t.get("size")) * float(t.get("price"))
+                            except Exception:
+                                continue
+                            k = ("b" if sd_ == "BUY" else "s") + ("u" if oc == "Up" else "d")
+                            tal[k] += usd
+                            if usd >= VF_PM_BIG_USD:
+                                tal[k.upper()] += usd
+        except Exception as e:
+            logger.debug(f"pm_flow_full: {e!r}")
+        if tal is None:
+            vf_diag["pm_fail"] += 1
+        _pmf_cache[key] = (time.monotonic(), tal)
+        if len(_pmf_cache) > 120:
+            for k_ in sorted(_pmf_cache, key=lambda k_: _pmf_cache[k_][0])[:60]:
+                _pmf_cache.pop(k_, None)
+    if not tal:
+        return None
+    if side == "UP":
+        ours, other = tal["bu"] + tal["sd"], tal["bd"] + tal["su"]
+        bo, bt = tal["Bu"] + tal["Sd"], tal["Bd"] + tal["Su"]
+    else:
+        ours, other = tal["bd"] + tal["su"], tal["bu"] + tal["sd"]
+        bo, bt = tal["Bd"] + tal["Su"], tal["Bu"] + tal["Sd"]
+    tot, btot = ours + other, bo + bt
+    return {"usd": round(tot), "share": round(ours / tot, 3) if tot > 0 else None,
+            "big_usd": round(btot), "big_share": round(bo / btot, 3) if btot > 0 else None}
+
+
+async def vf_eval(client: httpx.AsyncClient, symbol: str, coin: str, side: str, start_unix: int, tf: TF) -> dict:
+    out = {"block": False, "why": "", "imb": None, "big_net": None, "big_n": None, "n": None, "usd": None,
+           "pm_share": None, "pm_big_share": None}
+    if not VF_ON:
+        return out
+    sgn = 1.0 if side == "UP" else -1.0
+    why = []
+    try:
+        st = vf_stats(symbol)
+        if st and st["n"] >= VF_MIN_TRADES:
+            imb = sgn * st["imb"]
+            out.update(imb=round(imb, 3), n=st["n"], usd=st["usd"], big_n=st["big_n"])
+            if imb <= -VF_MAX_AGAINST:
+                why.append(f"біржовий об'єм проти: нетто {imb * 100:+.0f}% (${st['usd']:,} за {VF_WINDOW_SEC:g} с)")
+            if st["big_net"] is not None and st["big_n"] >= VF_MIN_BIG_N:
+                bn = sgn * st["big_net"]
+                out["big_net"] = round(bn, 3)
+                if bn <= -VF_WHALE_AGAINST:
+                    why.append(f"великі учасники проти: нетто {bn * 100:+.0f}% ({st['big_n']} угод ≥ ${st['big_thr']:,})")
+        if PM_FLOW_ON:
+            pf = await pm_flow_full(client, coin, side, start_unix, tf)
+            if pf and pf["share"] is not None and pf["usd"] >= VF_PM_MIN_USD:
+                out["pm_share"] = pf["share"]
+                out["pm_big_share"] = pf["big_share"]
+                if pf["share"] < VF_PM_MIN_SHARE:
+                    why.append(f"потік Polymarket проти: лише {pf['share'] * 100:.0f}% тиску за наш бік (${pf['usd']:,})")
+    except Exception as e:
+        logger.debug(f"vf_eval: {e!r}")
+    if why:
+        out["block"], out["why"] = True, "об'єм: " + "; ".join(why)
+    return out
+
+
+# ---------- 3. News / volatility jump filter ----------
+NEWS_ON = os.getenv("NEWS_FILTER", "true").strip().lower() == "true"
+NEWS_JUMP_SEC = float(os.getenv("NEWS_JUMP_SEC", "10"))
+NEWS_JUMP_Z = float(os.getenv("NEWS_JUMP_Z", "6"))               # a move this many times larger than a normal move of the same length = jump
+NEWS_JUMP_MIN_BPS = float(os.getenv("NEWS_JUMP_MIN_BPS", "3"))
+NEWS_COOLDOWN_SEC = float(os.getenv("NEWS_COOLDOWN_SEC", "120"))
+NEWS_VOL_LEVEL = int(os.getenv("NEWS_VOL_LEVEL", "2"))           # volatility monitor level (2 = high) that also counts as "news"
+NEWS_MARKET_COINS = int(os.getenv("NEWS_MARKET_COINS", "3"))     # this many coins jumped within the cooldown = market-wide shock
+NEWS_BEFORE_MIN = float(os.getenv("NEWS_BEFORE_MIN", "5"))
+NEWS_AFTER_MIN = float(os.getenv("NEWS_AFTER_MIN", "10"))
+news_state: Dict[str, dict] = {s_: {"last_jump": 0.0, "z": None, "move": None, "jump_move": None, "n": 0} for s_ in SYMBOLS}
+news_manual = {"until": 0.0}
+
+
+def _parse_news_events() -> list:
+    """NEWS_EVENTS="2026-12-10T13:30:00Z|US CPI;2026-12-16T19:00:00Z|FOMC" (UTC). Dates are NOT built in: enter the ones you care about."""
+    out = []
+    for part in os.getenv("NEWS_EVENTS", "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        ts_s, _, label = part.partition("|")
+        try:
+            out.append((datetime.fromisoformat(ts_s.strip().replace("Z", "+00:00")).timestamp(), label.strip() or "новина"))
+        except Exception:
+            logger.warning(f"NEWS_EVENTS: cannot read '{part}'")
+    return out
+
+
+NEWS_EVENTS = _parse_news_events()
+
+
+def news_update(symbol: str) -> None:
+    """Called on every 5m tick: size of the last NEWS_JUMP_SEC move against what is normal for this coin."""
+    try:
+        st = news_state[symbol]
+        pts = tick_hist[symbol]
+        if len(pts) < 30:
+            return
+        t_end, p_end = pts[-1]
+        target = t_end - NEWS_JUMP_SEC
+        t0 = p0 = None
+        for t, p in reversed(pts):
+            if t <= target:
+                t0, p0 = t, p
+                break
+        typ = (vol_state.get(symbol) or {}).get("typ_bps")
+        if not p0 or not typ or t_end - t0 > NEWS_JUMP_SEC * 2:
+            return
+        mv = (p_end / p0 - 1.0) * 1e4
+        z = abs(mv) / max(typ * math.sqrt(NEWS_JUMP_SEC / VOL_SHORT_SEC), 0.2)
+        st["z"], st["move"] = round(z, 1), round(mv, 2)
+        if z >= NEWS_JUMP_Z and abs(mv) >= NEWS_JUMP_MIN_BPS:
+            if time.time() - st["last_jump"] > NEWS_COOLDOWN_SEC:
+                logger.info(f"NEWS JUMP {symbol} {mv:+.1f} bps in {NEWS_JUMP_SEC:g}s (x{z:.1f} of normal)")
+            st["last_jump"], st["jump_move"] = time.time(), round(mv, 2)
+            st["n"] += 1
+    except Exception as e:
+        logger.debug(f"news_update: {e!r}")
+
+
+def news_check(symbol: str) -> dict:
+    out = {"block": False, "why": "", "z": (news_state.get(symbol) or {}).get("z")}
+    if not NEWS_ON:
+        return out
+    now = time.time()
+    why = []
+    if now < news_manual["until"]:
+        why.append(f"ручна пауза ще {int((news_manual['until'] - now) / 60) + 1} хв")
+    for ts, label in NEWS_EVENTS:
+        if ts - NEWS_BEFORE_MIN * 60 <= now <= ts + NEWS_AFTER_MIN * 60:
+            why.append(f"календар: {label}")
+    st = news_state.get(symbol) or {}
+    if st.get("last_jump") and now - st["last_jump"] <= NEWS_COOLDOWN_SEC:
+        why.append(f"різкий стрибок {st['jump_move']:+.1f} bps {int(now - st['last_jump'])} с тому")
+    recent = sum(1 for s in news_state.values() if s["last_jump"] and now - s["last_jump"] <= NEWS_COOLDOWN_SEC)
+    if recent >= NEWS_MARKET_COINS:
+        why.append(f"ринковий шок: {recent} монет стрибнули разом")
+    vs = vol_state.get(symbol) or {}
+    if vs.get("active") and int(vs.get("level") or 0) >= NEWS_VOL_LEVEL:
+        why.append(f"волатильність ×{(vs.get('ratio') or 0):.1f}")
+    if why:
+        out["block"], out["why"] = True, "новини/волатильність: " + "; ".join(why)
+    return out
+
+
+# ---------- 5. Entry price control ----------
+PC_ON = os.getenv("PRICE_CONTROL", "true").strip().lower() == "true"
+PC_MIN_EV_C = float(os.getenv("PC_MIN_EV_C", "1.5"))             # required expected profit per share after fee, cents
+PC_MAX_SPREAD_C = float(os.getenv("PC_MAX_SPREAD_C", "6"))
+PC_MAX_SLIP_C = float(os.getenv("PC_MAX_SLIP_C", "3"))           # average fill vs best ask for the reference stake
+PC_MAX_OVERPAY_C = float(os.getenv("PC_MAX_OVERPAY_C", "4"))     # average fill vs the mid price of the book
+PC_STAKE_USD = float(os.getenv("PC_STAKE_USD", "10"))
+PC_HAIRCUT = float(os.getenv("PC_HAIRCUT", "0.02"))
+PC_MAX_PRICE_C = float(os.getenv("PC_MAX_PRICE_C", "95"))
+_pcb_cache: Dict[tuple, tuple] = {}
+
+
+async def _pc_book(client: httpx.AsyncClient, coin: str, side: str, start_unix: int, tf: TF) -> Optional[dict]:
+    key = (tf.key, coin, side, start_unix)
+    c = _pcb_cache.get(key)
+    if c and time.monotonic() - c[0] < 2.0:
+        return c[1]
+    res = None
+    try:
+        meta = await paper_market_meta(client, f"{coin.lower()}-updown-{tf.key}-{start_unix}")
+        if meta and meta[0]:
+            want = "up" if side == "UP" else "down"
+            token = next((t for t, o in meta[1].items() if o.lower() == want), None)
+            if token:
+                r = await client.get("https://clob.polymarket.com/book", params={"token_id": token}, timeout=3.0)
+                if r.status_code == 200 and isinstance(r.json(), dict):
+                    bk = r.json()
+
+                    def lv(name, cap):
+                        o = []
+                        for x in (bk.get(name) or []):
+                            try:
+                                p, sz = float(x["price"]), float(x["size"])
+                            except Exception:
+                                continue
+                            if 0 < p <= cap and sz > 0:
+                                o.append((p, sz))
+                        return o
+                    res = {"asks": sorted(lv("asks", 0.99)), "bids": sorted(lv("bids", 1.0), reverse=True)}
+    except Exception as e:
+        logger.debug(f"pc book: {e!r}")
+    _pcb_cache[key] = (time.monotonic(), res)
+    if len(_pcb_cache) > 200:
+        for k_ in sorted(_pcb_cache, key=lambda k_: _pcb_cache[k_][0])[:100]:
+            _pcb_cache.pop(k_, None)
+    return res
+
+
+def pc_max_price(p_est: float, min_ev_c: float) -> float:
+    """Highest price x with p_est - x - fee(x) >= min_ev (cents -> 0..1)."""
+    target = min_ev_c / 100.0
+    lo, hi = 0.01, 0.99
+    if p_est - lo - fee_per_share(lo) - target < 0:
+        return 0.0
+    for _ in range(30):
+        m = (lo + hi) / 2
+        if p_est - m - fee_per_share(m) - target >= 0:
+            lo = m
+        else:
+            hi = m
+    return lo
+
+
+async def pc_eval(client: httpx.AsyncClient, coin: str, side: str, tf: TF, start_unix: int,
+                  p_side: Optional[float], acc_info: Optional[dict]) -> dict:
+    out = {"block": False, "why": "", "data": False}
+    if not PC_ON:
+        return out
+    try:
+        bk = await _pc_book(client, coin, side, start_unix, tf)
+        if not bk or not bk["asks"]:
+            return out                                           # no book = no judgement (fails open)
+        asks, bids = bk["asks"], bk["bids"]
+        ask = asks[0][0]
+        bid = bids[0][0] if bids else None
+        remaining, shares, cost = PC_STAKE_USD, 0.0, 0.0
+        for p, sz in asks:
+            take = min(sz, remaining / p)
+            shares += take
+            cost += take * p
+            remaining -= take * p
+            if remaining < 0.01:
+                break
+        avg = cost / shares if shares > 0 else ask
+        fee = fee_per_share(avg)
+        slip_c = (avg - ask) * 100
+        spread_c = (ask - bid) * 100 if bid is not None else None
+        overpay_c = (avg - (ask + bid) / 2) * 100 if bid is not None else None
+        p_est = (p_side - PC_HAIRCUT) if p_side is not None else None
+        if acc_info and acc_info.get("wr") is not None and acc_info.get("n", 0) >= ACC_MIN_N:
+            wr = acc_info["wr"] / 100.0                          # what really happened in this situation before
+            p_est = wr if p_est is None else min(p_est, wr)
+        ev_c = None if p_est is None else (p_est - avg - fee) * 100
+        max_px = None if p_est is None else min(pc_max_price(p_est, PC_MIN_EV_C), PC_MAX_PRICE_C / 100.0)
+        out.update(data=True, ask=round(ask, 3), bid=None if bid is None else round(bid, 3), avg=round(avg, 4),
+                   fee_c=round(fee * 100, 2), slip_c=round(slip_c, 2),
+                   spread_c=None if spread_c is None else round(spread_c, 1),
+                   overpay_c=None if overpay_c is None else round(overpay_c, 2),
+                   p_est=None if p_est is None else round(p_est, 3), ev_c=None if ev_c is None else round(ev_c, 2),
+                   max_px=None if max_px is None else round(max_px, 3))
+        why = []
+        if ask > PC_MAX_PRICE_C / 100.0:
+            why.append(f"ціна {ask * 100:.0f}¢ вища за {PC_MAX_PRICE_C:g}¢")
+        if ev_c is not None and ev_c < PC_MIN_EV_C:
+            tail = f", вигідна ціна до {max_px * 100:.0f}¢" if max_px else ""
+            why.append(f"ціна {avg * 100:.0f}¢ (+комісія {fee * 100:.1f}¢): очікуваний прибуток {ev_c:+.1f}¢ < {PC_MIN_EV_C:g}¢{tail}")
+        if spread_c is not None and spread_c > PC_MAX_SPREAD_C:
+            why.append(f"спред {spread_c:.1f}¢ > {PC_MAX_SPREAD_C:g}¢")
+        if slip_c > PC_MAX_SLIP_C:
+            why.append(f"проковзування {slip_c:.1f}¢ > {PC_MAX_SLIP_C:g}¢")
+        if overpay_c is not None and overpay_c > PC_MAX_OVERPAY_C:
+            why.append(f"переплата проти середини книги {overpay_c:.1f}¢ > {PC_MAX_OVERPAY_C:g}¢")
+        if why:
+            out["block"], out["why"] = True, "ціна входу: " + "; ".join(why)
+    except Exception as e:
+        logger.debug(f"pc_eval: {e!r}")
+    return out
+
+
+# ---------- 4. Self-learning ----------
+LEARN_FILE = os.getenv("LEARN_FILE", "learn_state.json")
+LEARN_MIN_ROWS = int(os.getenv("LEARN_MIN_ROWS", "80"))          # closed signals with indicators needed before any rule is judged
+LEARN_TRAIN_FRAC = float(os.getenv("LEARN_TRAIN_FRAC", "0.6"))   # older part = rule is searched here, newer part = rule is tested here
+LEARN_MIN_LIFT = float(os.getenv("LEARN_MIN_LIFT", "0.08"))      # win-rate gap between kept and dropped signals on the old part
+LEARN_MIN_TEST_LIFT = float(os.getenv("LEARN_MIN_TEST_LIFT", "0.04"))
+LEARN_MIN_Z = float(os.getenv("LEARN_MIN_Z", "1.5"))
+LEARN_MIN_TEST_DROP = int(os.getenv("LEARN_MIN_TEST_DROP", "10"))
+LEARN_REVAL_EVERY = int(os.getenv("LEARN_REVAL_EVERY", "10"))    # re-check after this many new closed signals
+LEARN_CONFIRM_RUNS = int(os.getenv("LEARN_CONFIRM_RUNS", "2"))   # a rule may block only after this many consecutive confirmations
+LEARN_MAX_RULES = int(os.getenv("LEARN_MAX_RULES", "3"))
+LEARN_FEAT_KEYS = ("lead", "conf", "sec", "model_p", "hist_wr", "mom", "tf15", "reg_pct", "eff", "rv_bps", "vol_ratio",
+                   "rev_mom", "rev_retrace", "ref_mom", "vf_imb", "vf_big_net", "pm_share", "pm_big_share", "news_z",
+                   "spread_c", "obi", "liq_usd", "ask", "ev_c", "slip_c")
+learn_state: dict = {"rules": [], "streak": {}, "runs": 0, "n_rows": 0, "last_run": None, "closed_seen": 0, "since_run": 0,
+                     "last_t": 0.0, "prev": {}, "note": "ще немає даних"}
+
+
+def learn_build_feat(symbol: str, signal: dict, mode: str, tf: TF, seconds_passed: float, p_side: Optional[float],
+                     acc_info: Optional[dict], nt_ctx: Optional[dict], rv: dict, vf: dict, nw: dict, pc: Optional[dict]) -> dict:
+    sgn = 1.0 if signal.get("side") == "UP" else -1.0
+    reg = (_reg.get(symbol) or {}).get("cur") or {}
+    vs = vol_state.get(symbol) or {}
+    ob = (nt_ctx or {}).get("ob") or {}
+    r = ref_info(symbol, signal.get("side"), get_window_start_unix(tf))
+    f = {
+        "lead": abs(signal.get("lead_bps") or 0.0), "conf": signal.get("confidence"), "sec": seconds_passed / tf.seconds,
+        "model_p": p_side, "hist_wr": (acc_info or {}).get("wr"), "mom": sgn * float(signal.get("mom_short") or 0.0),
+        "tf15": 1.0 if tf.key == "15m" else 0.0, "reg_pct": reg.get("pct"), "eff": reg.get("eff"), "rv_bps": reg.get("rv_bps"),
+        "vol_ratio": vs.get("ratio"), "rev_mom": rv.get("mom"), "rev_retrace": rv.get("retrace") or 0.0,
+        "ref_mom": rv.get("ref_mom"), "vf_imb": vf.get("imb"), "vf_big_net": vf.get("big_net"), "pm_share": vf.get("pm_share"),
+        "pm_big_share": vf.get("pm_big_share"), "news_z": nw.get("z"),
+        "spread_c": (pc or {}).get("spread_c") if (pc or {}).get("spread_c") is not None else ob.get("spread_c"),
+        "obi": ob.get("obi"), "liq_usd": ob.get("liq_usd"), "ask": (pc or {}).get("ask"),
+        "ev_c": (pc or {}).get("ev_c"), "slip_c": (pc or {}).get("slip_c"),
+    }
+    if r and r.get("lead_bps") is not None and f.get("ref_mom") is None and r.get("mom10_bps") is not None:
+        f["ref_mom"] = sgn * r["mom10_bps"]
+    return {k: _fnum(v) for k, v in f.items() if v is not None and _fnum(v) is not None}
+
+
+def feat_line(feat: dict) -> str:
+    if not feat:
+        return ""
+    names = (("vf_imb", "об'єм"), ("vf_big_net", "великі"), ("rev_retrace", "відкат"), ("ask", "ціна"), ("ev_c", "EV¢"), ("news_z", "новини z"))
+    return "Перед входом: " + ", ".join(f"{lb} {feat[k]:g}" for k, lb in names if k in feat)
+
+
+def _learn_rows() -> list:
+    rows = []
+    for h in full_log:
+        try:
+            if h.get("result") not in ("win", "loss") or not isinstance(h.get("feat"), dict) or h.get("mode") == "value":
+                continue
+            t = datetime.fromisoformat(str(h["time"])).timestamp()
+            px = h.get("gate_price") or h.get("mkt_price") or h["feat"].get("ask")
+            rows.append({"t": t, "y": 1 if h["result"] == "win" else 0, "f": h["feat"], "px": px})
+        except Exception:
+            continue
+    rows.sort(key=lambda r: r["t"])
+    return rows
+
+
+def _grp(rows: list) -> dict:
+    n = len(rows)
+    w = sum(r["y"] for r in rows)
+    pn = [(r["y"] - r["px"] - fee_per_share(r["px"])) * 100 for r in rows if r.get("px")]
+    return {"n": n, "w": w, "wr": round(w / n, 3) if n else None, "pnl_c": round(sum(pn) / len(pn), 2) if pn else None}
+
+
+def _z2(a: dict, b: dict) -> Optional[float]:
+    if not a["n"] or not b["n"]:
+        return None
+    p = (a["w"] + b["w"]) / (a["n"] + b["n"])
+    se = math.sqrt(max(p * (1 - p) * (1 / a["n"] + 1 / b["n"]), 1e-9))
+    return (a["w"] / a["n"] - b["w"] / b["n"]) / se
+
+
+def _keeps(v: float, op: str, thr: float) -> bool:
+    return v >= thr if op == ">=" else v <= thr
+
+
+def _split(rows: list, feat: str, op: str, thr: float):
+    keep = [r for r in rows if feat in r["f"] and _keeps(r["f"][feat], op, thr)]
+    drop = [r for r in rows if feat in r["f"] and not _keeps(r["f"][feat], op, thr)]
+    return keep, drop
+
+
+def learn_validate() -> None:
+    """Rule search on the OLDER part of the history, test on the NEWER part, and a forward check of last run's rules on the
+    signals that closed since. A rule 'x must be >= / <= thr' is useful when signals that violate it really win less."""
+    rows = _learn_rows()
+    st = learn_state
+    st["runs"] += 1
+    st["last_run"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    st["n_rows"] = len(rows)
+    if len(rows) < LEARN_MIN_ROWS:
+        st["note"] = f"ще мало даних: {len(rows)}/{LEARN_MIN_ROWS} закритих сигналів із показниками"
+        st["rules"] = []
+        return
+    cut = int(len(rows) * LEARN_TRAIN_FRAC)
+    train, test = rows[:cut], rows[cut:]
+    prev = st.get("prev") or {}
+    out = []
+    for feat in LEARN_FEAT_KEYS:
+        tr = [r for r in train if feat in r["f"]]
+        te = [r for r in test if feat in r["f"]]
+        if len(tr) < 40:
+            continue
+        m = max(12, int(0.12 * len(tr)))
+        vals = sorted(r["f"][feat] for r in tr)
+        best = None
+        for q in (0.2, 0.35, 0.5, 0.65, 0.8):
+            thr = vals[min(len(vals) - 1, int(len(vals) * q))]
+            for op in (">=", "<="):
+                keep, drop = _split(tr, feat, op, thr)
+                if len(keep) < m or len(drop) < m:
+                    continue
+                a, b = _grp(keep), _grp(drop)
+                lift = a["wr"] - b["wr"]
+                if lift > 0 and (best is None or lift > best["lift"]):
+                    best = {"op": op, "thr": thr, "lift": lift, "train_keep": a, "train_drop": b}
+        if not best:
+            continue
+        k2, d2 = _split(te, feat, best["op"], best["thr"])
+        a2, b2 = _grp(k2), _grp(d2)
+        tlift = (a2["wr"] - b2["wr"]) if (a2["n"] and b2["n"]) else None
+        z = _z2(a2, b2)
+        if (best["lift"] >= LEARN_MIN_LIFT and tlift is not None and tlift >= LEARN_MIN_TEST_LIFT
+                and b2["n"] >= LEARN_MIN_TEST_DROP and z is not None and z >= LEARN_MIN_Z):
+            status = "validated"
+        elif tlift is not None and tlift > 0:
+            status = "weak"
+        else:
+            status = "rejected"
+        key = f"{feat}{best['op']}"
+        fwd = None
+        pr = prev.get(key)
+        if pr and pr.get("thr") is not None:                      # last run's rule on signals that closed AFTER that run
+            newer = [r for r in rows if r["t"] > float(pr.get("t_last") or 0)]
+            fk, fd = _split(newer, feat, pr["op"], pr["thr"])
+            fa, fb = _grp(fk), _grp(fd)
+            fwd = {"n_new": len(newer), "keep": fa, "drop": fb,
+                   "lift": (round(fa["wr"] - fb["wr"], 3) if (fa["n"] and fb["n"]) else None)}
+        streak = int(st["streak"].get(key, 0))
+        if status == "validated":
+            if fwd and fwd["drop"]["n"] >= 5 and fwd["lift"] is not None and fwd["lift"] < 0:
+                streak = 0                                        # did not hold on NEW data
+                fwd["verdict"] = "не підтвердилось на нових даних"
+            else:
+                streak += 1
+                if fwd and fwd["lift"] is not None:
+                    fwd["verdict"] = "підтвердилось на нових даних"
+        else:
+            streak = 0
+        st["streak"][key] = streak
+        out.append({"feat": feat, "op": best["op"], "thr": _fnum(best["thr"], 4), "status": status, "streak": streak,
+                    "active": status == "validated" and streak >= LEARN_CONFIRM_RUNS,
+                    "train_lift": round(best["lift"], 3), "test_lift": None if tlift is None else round(tlift, 3),
+                    "z": None if z is None else round(z, 2), "train": {"keep": best["train_keep"], "drop": best["train_drop"]},
+                    "test": {"keep": a2, "drop": b2}, "forward": fwd})
+    order = {"validated": 0, "weak": 1, "rejected": 2}
+    out.sort(key=lambda r: (order[r["status"]], -(r["z"] or -9)))
+    st["rules"] = out
+    st["prev"] = {f"{r['feat']}{r['op']}": {"op": r["op"], "thr": r["thr"], "t_last": rows[-1]["t"]} for r in out if r["status"] == "validated"}
+    st["streak"] = {k: v for k, v in st["streak"].items() if v > 0}
+    act = [r for r in out if r["active"]]
+    st["note"] = (f"{len(act)} активних правил, {sum(1 for r in out if r['status'] == 'validated')} підтверджених на тестових даних"
+                  if out else "корисних показників поки не знайдено")
+
+
+def learn_save() -> None:
+    try:
+        tmp = LEARN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(learn_state, f, ensure_ascii=False)
+        os.replace(tmp, LEARN_FILE)
+    except Exception as e:
+        logger.debug(f"learn_save: {e!r}")
+
+
+def learn_load() -> None:
+    try:
+        if os.path.exists(LEARN_FILE):
+            with open(LEARN_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                learn_state.update({k: d[k] for k in learn_state if k in d})
+                logger.info(f"learn: restored state ({len(learn_state['rules'])} rules, run {learn_state['runs']})")
+    except Exception as e:
+        logger.warning(f"learn load failed: {e!r}")
+
+
+def learn_on_result(h: dict, tf_key: str) -> None:
+    """A signal just closed: its indicators (h['feat'], saved before the entry) are now paired with win/loss in the log.
+    Every LEARN_REVAL_EVERY closed signals the rules are searched again and checked on the newer data."""
+    try:
+        if not isinstance(h.get("feat"), dict) or h.get("mode") == "value":
+            return
+        learn_state["closed_seen"] += 1
+        learn_state["since_run"] += 1
+        if learn_state["since_run"] >= LEARN_REVAL_EVERY:
+            learn_state["since_run"] = 0
+            learn_validate()
+            learn_save()
+    except Exception as e:
+        logger.debug(f"learn_on_result: {e!r}")
+
+
+def learn_gate(feat: dict) -> dict:
+    out = {"block": False, "why": ""}
+    why = []
+    act = [r for r in learn_state.get("rules", []) if r.get("active")][:LEARN_MAX_RULES]
+    for r in act:
+        v = feat.get(r["feat"])
+        if v is None or r["thr"] is None or _keeps(v, r["op"], r["thr"]):
+            continue
+        d = r["test"]["drop"]
+        why.append(f"{r['feat']}={v:g} (треба {r['op']} {r['thr']:g}; такі сигнали вигравали {d['wr'] * 100:.0f}%, n={d['n']})")
+    if why:
+        out["block"], out["why"] = True, "самонавчання: " + "; ".join(why)
+    return out
+
+
+def learn_report_text() -> str:
+    st = learn_state
+    lines = [f"🧠 Самонавчання: {st['note']}", f"Закритих сигналів із показниками: {st['n_rows']} · перевірок: {st['runs']} · "
+             f"блокування правилами: {'УВІМК.' if LEARN_ENFORCE else 'вимкнено (лише запис)'}"]
+    for r in st["rules"][:8]:
+        t = r["test"]
+        lines.append(f"{'✅' if r['status'] == 'validated' else '➖' if r['status'] == 'weak' else '✖️'} {r['feat']} {r['op']} {r['thr']:g}: "
+                     f"тест WR {('%.0f' % (t['keep']['wr'] * 100)) if t['keep']['wr'] is not None else '—'}% проти "
+                     f"{('%.0f' % (t['drop']['wr'] * 100)) if t['drop']['wr'] is not None else '—'}% (n={t['keep']['n']}/{t['drop']['n']}), "
+                     f"z={r['z']}, підтверджень {r['streak']}" + (" · АКТИВНЕ" if r["active"] else ""))
+    if not st["rules"]:
+        lines.append("Правил поки немає: потрібно більше закритих сигналів.")
+    lines.append("Правило діє, лише якщо підтвердилось на тестових даних і на нових сигналах кілька перевірок поспіль.")
+    return "\n".join(lines)
+
+
+# ---------- the whole layer ----------
+async def sm_eval(client: httpx.AsyncClient, symbol: str, ws, signal: dict, mode: str, tf: TF, start_unix: int,
+                  seconds_passed: int, price: float, nt_ctx: Optional[dict], acc_info: Optional[dict]) -> dict:
+    coin = symbol.replace("USDT", "")
+    side = signal["side"]
+    wb: Dict[str, str] = {}
+    pu = model_prob_up(ws.price_to_beat, price, seconds_passed, ws.series, tf.seconds)
+    p_side = None if pu is None else (pu if side == "UP" else 1.0 - pu)
+    rv = rev_check(symbol, ws, side, price, seconds_passed, start_unix, tf)
+    if rv["block"]:
+        wb["rev"] = rv["why"]
+    nw = news_check(symbol)
+    if nw["block"]:
+        wb["news"] = nw["why"]
+    vf: dict = {}
+    pc: Optional[dict] = None
+    if not [k for k in wb if k in SM_ENFORCE]:                    # network checks only when the cheap local ones passed
+        vf = await vf_eval(client, symbol, coin, side, start_unix, tf)
+        if vf["block"]:
+            wb["vol"] = vf["why"]
+        if not ("vol" in wb and "vol" in SM_ENFORCE):
+            pc = await pc_eval(client, coin, side, tf, start_unix, p_side, acc_info)
+            if pc.get("block"):
+                wb["price"] = pc["why"]
+    feat = learn_build_feat(symbol, signal, mode, tf, seconds_passed, p_side, acc_info, nt_ctx, rv, vf, nw, pc)
+    lg = learn_gate(feat)
+    if lg["block"]:
+        wb["learn"] = lg["why"]
+    sm_diag["evaluated"] += 1
+    for k in wb:
+        sm_diag["would_block"][k] += 1
+    return {"wb": sorted(wb), "why": wb, "feat": feat, "pc": pc if (pc and pc.get("data")) else None,
+            "rev": rv, "vf": vf, "news": nw}
+
+
+def sm_payload() -> dict:
+    now = time.time()
+    return {"enforce": sorted(SM_ENFORCE), "diag": sm_diag, "manual_pause_left_min": max(0, round((news_manual["until"] - now) / 60, 1)),
+            "news": {k.replace("USDT", ""): {"z": v["z"], "move": v["move"], "jumps": v["n"],
+                                              "since_jump_s": int(now - v["last_jump"]) if v["last_jump"] else None}
+                     for k, v in news_state.items()},
+            "volume": {"diag": {k: v for k, v in vf_diag.items()},
+                       "coins": {s.replace("USDT", ""): vf_stats(s) for s in SYMBOLS}},
+            "learn": {k: learn_state[k] for k in ("runs", "n_rows", "last_run", "note", "closed_seen")} | {"enforce": LEARN_ENFORCE,
+                      "rules": learn_state["rules"]},
+            "config": {"rev": REV_ON, "volume": VF_ON, "pm_flow": PM_FLOW_ON, "news": NEWS_ON, "price": PC_ON,
+                       "news_events": [{"ts": ts, "label": lb} for ts, lb in NEWS_EVENTS]}}
+
+
+def sm_report_text() -> str:
+    lines = [f"🛡 Розумні фільтри (блокують: {', '.join(sorted(SM_ENFORCE)) or 'нічого'})", f"Перевірено сигналів: {sm_diag['evaluated']}"]
+    names = {"rev": "розворот", "vol": "об'єм", "news": "новини", "price": "ціна входу", "learn": "самонавчання"}
+    for k in SM_LAYERS:
+        lines.append(f"{names[k]}: заблокував би {sm_diag['would_block'][k]}, реально заблокував {sm_diag['blocked'][k]}")
+    if sm_diag["last_block"]:
+        lines.append("Останнє блокування: " + sm_diag["last_block"])
+    return "\n".join(lines)
+
+
+learn_load()
+
+
 async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int, window_start: datetime,
                          tf: Optional[TF] = None) -> bool:
     """One tick for one coin. Returns False if there is no fresh Chainlink price (coin paused).
@@ -3788,6 +4595,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
                 h["actual"] = actual
                 h["move"] = round(final - open_p, 6)
                 tg_result(h, tf.key)
+                learn_on_result(h, tf.key)
 
     if (ws.window_start is not None and ws.window_start != window_start
             and ws.early and ws.early.get("side") and ws.price_to_beat and ws.last_price):
@@ -3906,6 +4714,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
     if is5:            # one shared tick history: only the 5m loop writes it (otherwise ticks would be doubled)
         tick_hist[symbol].append((time.time(), price))
         vol_update(symbol)
+        news_update(symbol)
 
     if not ws.open_final:
         ws.series.append((round((now_utc - ws.window_start).total_seconds(), 1), price))
@@ -3967,18 +4776,10 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
             signal, mode = early_signal(symbol, ws, price, seconds_passed, tf), "early"
     acc_info = None
     if signal and mode != "stat":
-        acc_info = acc_cell(tf, symbol, seconds_passed, abs(signal.get("lead_bps") or 0.0))
+        acc_info = acc_cell(tf, seconds_passed, abs(signal.get("lead_bps") or 0.0))
         if ACC_GATE:
             if acc_info is None or acc_info["n"] < ACC_MIN_N:
                 acc_diag["no_data"] += 1
-                if ACC_FAIL_CLOSED:
-                    acc_diag["blocked"] += 1
-                    n_seen = acc_info["n"] if acc_info else 0
-                    why = f"недостатньо власної історії для {symbol.replace('USDT', '')} {tf.key} (n={n_seen}, потрібно {ACC_MIN_N})"
-                    acc_diag["last_block"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s: {why}"
-                    ws.blocked = {"side": signal["side"], "price": 0, "kind": "acc", "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"],
-                                  "n": n_seen, "mode": "data", "wr": None, "need": ACC_MIN_N, "unit": "зразків"}
-                    return True  # fail closed: do not guess when this coin/timeframe has no reliable history
             elif (acc_info["lb"] < ACC_MIN_LB) if ACC_MODE == "ev" else (acc_info["wr"] < ACC_MIN_WR):
                 acc_diag["blocked"] += 1
                 if ACC_MODE == "ev":
@@ -4031,6 +4832,21 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
                 nt_diag["last_block"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s: {why}"
                 ws.blocked = {"side": signal["side"], "price": 0, "kind": "nt", "why": why, "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"]}
                 return True        # keep watching: the situation may change before the window ends
+    sm_ctx = None
+    if signal:
+        try:
+            sm_ctx = await sm_eval(client, symbol, ws, signal, mode, tf, start_unix, seconds_passed, price, nt_ctx, acc_info)
+        except Exception as e:
+            logger.warning(f"sm_eval: {e!r}")
+        if sm_ctx:
+            hit = [k for k in sm_ctx["wb"] if k in SM_ENFORCE]
+            if hit:
+                for k in hit:
+                    sm_diag["blocked"][k] += 1
+                why = "; ".join(sm_ctx["why"][k] for k in hit)
+                sm_diag["last_block"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s: {why}"
+                ws.blocked = {"side": signal["side"], "price": 0, "kind": "sm", "why": why, "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"]}
+                return True        # keep watching: a reversal fades, the news calms down, the price may come back to a fair level
     ws.blocked = None
     if signal:
         gate_px = None
@@ -4061,6 +4877,11 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         if nt_ctx:
             entry["nt"] = {"wb": nt_ctx["wb"], "regime": nt_ctx["regime"], "reg_pct": nt_ctx["reg_pct"], "session": nt_ctx["session"],
                            "ob": nt_ctx["ob"]}
+        if sm_ctx:
+            entry["sm"] = {"wb": sm_ctx["wb"]}
+            entry["feat"] = sm_ctx["feat"]                 # indicators BEFORE the entry: paired with win/loss when the signal closes
+            if sm_ctx.get("pc"):
+                entry["pc"] = sm_ctx["pc"]
         nt_window.setdefault((tf.key, start_unix), []).append((symbol.replace("USDT", ""), signal["side"]))
         if len(nt_window) > 60:
             for _k in sorted(nt_window)[:30]:
@@ -4070,6 +4891,8 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         tg_signal(entry, tf.key)
         if is5:            # virtual wallets (and live, via wallet 1) trade only 5m signals
             ctx = build_entry_ctx(symbol, signal["side"], start_unix, seconds_passed, abs(signal.get("lead_bps") or 0.0), tf)
+            if sm_ctx and sm_ctx.get("pc") and sm_ctx["pc"].get("max_px") is not None and PC_ON:
+                ctx["pc_max"] = sm_ctx["pc"]["max_px"]       # never pay above the price where the trade still has an edge after fee
             entry["ind"] = _ind_summary(ctx)
             spawn(paper_open(client, symbol, signal["side"], start_unix, p_side, mode, ctx))
         spawn(_attach_mkt_price(client, entry, symbol.replace("USDT", ""), signal["side"], start_unix, tf))
@@ -4259,7 +5082,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
-                         "build": BUILD_TAG, "forecast": {k: {"mode": t.fc_info.get("mode", "prior"), "n": len(t.fc_train), "w": {a: round(b, 3) for a, b in t.fc_w.items()}} for k, t in TFS.items()}, "make_keys": mk_diag, "value_diag": value_diag, "acc_gate": acc_diag, "pyth": pyth_diag, "telegram": tg_diag, "no_trade": {**nt_diag, "regimes": {k.replace("USDT", ""): (v.get("cur") or {}).get("name") for k, v in _reg.items()}}, "lgb_shadow": lgb_diag, "state_backup": {k: v for k, v in backup_diag.items() if k != "last_hash"}, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
+                         "build": BUILD_TAG, "forecast": {k: {"mode": t.fc_info.get("mode", "prior"), "n": len(t.fc_train), "w": {a: round(b, 3) for a, b in t.fc_w.items()}} for k, t in TFS.items()}, "make_keys": mk_diag, "value_diag": value_diag, "acc_gate": acc_diag, "pyth": pyth_diag, "telegram": tg_diag, "no_trade": {**nt_diag, "regimes": {k.replace("USDT", ""): (v.get("cur") or {}).get("name") for k, v in _reg.items()}}, "lgb_shadow": lgb_diag, "smart": {"enforce": sorted(SM_ENFORCE), **sm_diag, "learn": learn_state["note"], "volume_feed": {k: v for k, v in vf_diag.items() if k != "last_match"}}, "state_backup": {k: v for k, v in backup_diag.items() if k != "last_hash"}, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
                          "feed_source": ("polybolt" if polybolt_healthy() else ("pyth" if pyth_diag["active"] else ("coinbase" if time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15 else "none"))), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
@@ -4559,7 +5382,7 @@ function render(d,sx){
       const cf=m.signal.mode==="early"?"ранній":(m.signal.mode==="stat"?"⏱ ":"")+(m.signal.confidence*100).toFixed(0)+"%";
       sh=`<span class="bs ${s==="UP"?"bu":"bd"}">${s==="UP"?"ВГОРУ":"ВНИЗ"} ${cf}${sc}${m.signal.model_p!=null?` · P${Math.round(m.signal.model_p*100)}`:""}</span>`;
     }else if(m.blocked){
-      sh=`<span class="bs bw" title="Сигнал очікує проходження фільтра">${m.blocked.kind==="nt"?("NO TRADE: "+m.blocked.why+" · чекаю"):m.blocked.kind==="acc"?(m.blocked.mode==="data"?("недостатньо історії: "+m.blocked.n+"/"+m.blocked.need+" · чекаю"):(m.blocked.mode==="ev"?"немає доказу прибутку ":"історично ")+m.blocked.wr+(m.blocked.unit||"%")+" < "+m.blocked.need+(m.blocked.unit||"%")+" · чекаю"):m.blocked.kind==="none"?"ціна ринку невідома · чекаю":(m.blocked.price+"¢ "+(m.blocked.kind==="low"?"< "+m.blocked.lo:"> "+m.blocked.hi)+"¢ · пропуск")}</span>`;
+      sh=`<span class="bs bw" title="Сигнал готовий, але ціна ${m.blocked.price}¢ поза діапазоном ${m.blocked.lo}–${m.blocked.hi}¢">${m.blocked.kind==="nt"?("NO TRADE: "+m.blocked.why+" · чекаю"):m.blocked.kind==="sm"?("ФІЛЬТР: "+m.blocked.why+" · чекаю"):m.blocked.kind==="acc"?((m.blocked.mode==="ev"?"немає доказу прибутку ":"історично ")+m.blocked.wr+(m.blocked.unit||"%")+" < "+m.blocked.need+(m.blocked.unit||"%")+" · чекаю"):m.blocked.kind==="none"?"ціна ринку невідома · чекаю":(m.blocked.price+"¢ "+(m.blocked.kind==="low"?"< "+m.blocked.lo:"> "+m.blocked.hi)+"¢ · пропуск")}</span>`;
     }else if(d.seconds_passed>=d.confirm_at&&m.live_side){
       sh=`<span class="bs bw">${m.live_side} ~${(m.live_confidence*100).toFixed(0)}%${m.model_p_up!=null?` · P${Math.round((m.live_side==="UP"?m.model_p_up:1-m.model_p_up)*100)}`:""}</span>`;
     }else if(d.seconds_passed>=d.confirm_at&&m.live_reason){
@@ -4948,6 +5771,14 @@ HTML_PAGE = (HTML_PAGE.replace("<!--P5-->", _PANELS.replace("@@", "").replace("@
              .replace("<!--P15-->", _PANELS.replace("@@", "15").replace("@T@", "15m")))
 
 
+async def api_smart(request):
+    return JSONResponse(sm_payload())
+
+
+async def api_learn(request):
+    return JSONResponse({"enforce": LEARN_ENFORCE, "state": learn_state, "report": learn_report_text()})
+
+
 async def dashboard(request):
     return HTMLResponse(HTML_PAGE)
 
@@ -5166,6 +5997,8 @@ app = Starlette(
         Route("/api/forecast_stats", api_forecast_stats),
         Route("/api/signal_cfg", api_signal_cfg, methods=["GET", "POST"]),
         Route("/api/live/arm", api_live_arm, methods=["POST"]),
+        Route("/api/smart", api_smart),
+        Route("/api/learn", api_learn),
         Route("/health", health),
     ],
     lifespan=_lifespan,
