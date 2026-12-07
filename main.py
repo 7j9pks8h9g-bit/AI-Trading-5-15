@@ -53,7 +53,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-BUILD_TAG = "2026-12-05-r21-quote-fix"
+BUILD_TAG = "2026-12-07-r22-coin-accuracy-gate"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -630,14 +630,18 @@ STAT_BANDS = (10.0, 15.0, 20.0, 30.0)                                # lead band
 _edge_tab: Dict[str, tuple] = {}
 
 
-def _edge_table(tf: TF) -> dict:
-    """{(checkpoint second, lead band): stats} built from the recorded calibration samples (cached for 20 s)."""
+def _edge_table(tf: TF, symbol: str) -> dict:
+    """Per-coin {(checkpoint second, lead band): stats}; never mix one coin's history into another's gate."""
+    coin = str(symbol).replace("USDT", "").upper()
+    cache_key = f"{tf.key}:{coin}"
     now = time.time()
-    c = _edge_tab.get(tf.key)
+    c = _edge_tab.get(cache_key)
     if c and now - c[0] < 20.0:
         return c[1]
     acc: Dict[tuple, list] = {}
-    for _coin, cp, lead, _up, win, ask, _mom, _ts in tf.calib:
+    for sample_coin, cp, lead, _up, win, ask, _mom, _ts in tf.calib:
+        if str(sample_coin).upper() != coin:
+            continue
         a = abs(lead)
         band = None
         for b in STAT_BANDS:
@@ -656,7 +660,7 @@ def _edge_table(tf: TF) -> dict:
         mean = sm / n
         se = math.sqrt(max(sq / n - mean * mean, 0.0) / n)
         tab[k] = {"n": n, "pnl": round(mean * 100, 2), "lb": round((mean - STAT_EARLY_Z * se) * 100, 2), "wr": round(w / n * 100, 1)}
-    _edge_tab[tf.key] = (now, tab)
+    _edge_tab[cache_key] = (now, tab)
     return tab
 
 
@@ -676,7 +680,7 @@ def stat_early_signal(symbol: str, ws: "WindowState", price: float, seconds_pass
         for b in STAT_BANDS:
             if lead >= b * tf.lead_scale:
                 band = b
-        cell = _edge_table(tf).get((cp, band)) if band is not None else None
+        cell = _edge_table(tf, symbol).get((cp, band)) if band is not None else None
         if not cell or cell["n"] < STAT_EARLY_MIN_N or cell["lb"] < STAT_EARLY_MIN_PNL:
             return None
         r = ref_info(symbol, sig["side"], int(ws.window_start.timestamp()))
@@ -696,10 +700,12 @@ ACC_MIN_WR = float(os.getenv("ACC_MIN_WR", "85"))        # percent: recorded win
 ACC_MIN_N = int(os.getenv("ACC_MIN_N", "40"))            # at least this many recorded cases in the cell
 ACC_MODE = os.getenv("ACC_MODE", "wr").strip().lower()   # "wr": need recorded win rate >= ACC_MIN_WR; "ev": need recorded profit proof
 ACC_MIN_LB = float(os.getenv("ACC_MIN_LB", "0"))         # ev mode: lower bound of recorded result per share, cents, must be >= this
-acc_diag = {"on": ACC_GATE, "mode": ACC_MODE, "min_wr": ACC_MIN_WR, "min_lb": ACC_MIN_LB, "min_n": ACC_MIN_N, "passed": 0, "blocked": 0, "no_data": 0, "last_block": None}
+ACC_FAIL_CLOSED = os.getenv("ACC_FAIL_CLOSED", "true").strip().lower() in ("1", "true", "yes", "on")
+acc_diag = {"on": ACC_GATE, "mode": ACC_MODE, "min_wr": ACC_MIN_WR, "min_lb": ACC_MIN_LB, "min_n": ACC_MIN_N,
+            "per_coin": True, "fail_closed": ACC_FAIL_CLOSED, "passed": 0, "blocked": 0, "no_data": 0, "last_block": None}
 
 
-def acc_cell(tf: TF, seconds_passed: int, lead_abs: float) -> Optional[dict]:
+def acc_cell(tf: TF, symbol: str, seconds_passed: int, lead_abs: float) -> Optional[dict]:
     """Recorded stats {n, wr, pnl, lb} for the checkpoint at/below this second and the lead band; None if unknown."""
     try:
         cps = [c for c in tf.cps if c <= seconds_passed]
@@ -711,7 +717,7 @@ def acc_cell(tf: TF, seconds_passed: int, lead_abs: float) -> Optional[dict]:
                 band = b
         if band is None:
             return None
-        return _edge_table(tf).get((cps[-1], band))
+        return _edge_table(tf, symbol).get((cps[-1], band))
     except Exception:
         return None
 
@@ -3961,10 +3967,18 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
             signal, mode = early_signal(symbol, ws, price, seconds_passed, tf), "early"
     acc_info = None
     if signal and mode != "stat":
-        acc_info = acc_cell(tf, seconds_passed, abs(signal.get("lead_bps") or 0.0))
+        acc_info = acc_cell(tf, symbol, seconds_passed, abs(signal.get("lead_bps") or 0.0))
         if ACC_GATE:
             if acc_info is None or acc_info["n"] < ACC_MIN_N:
                 acc_diag["no_data"] += 1
+                if ACC_FAIL_CLOSED:
+                    acc_diag["blocked"] += 1
+                    n_seen = acc_info["n"] if acc_info else 0
+                    why = f"недостатньо власної історії для {symbol.replace('USDT', '')} {tf.key} (n={n_seen}, потрібно {ACC_MIN_N})"
+                    acc_diag["last_block"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s: {why}"
+                    ws.blocked = {"side": signal["side"], "price": 0, "kind": "acc", "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"],
+                                  "n": n_seen, "mode": "data", "wr": None, "need": ACC_MIN_N, "unit": "зразків"}
+                    return True  # fail closed: do not guess when this coin/timeframe has no reliable history
             elif (acc_info["lb"] < ACC_MIN_LB) if ACC_MODE == "ev" else (acc_info["wr"] < ACC_MIN_WR):
                 acc_diag["blocked"] += 1
                 if ACC_MODE == "ev":
@@ -4545,7 +4559,7 @@ function render(d,sx){
       const cf=m.signal.mode==="early"?"ранній":(m.signal.mode==="stat"?"⏱ ":"")+(m.signal.confidence*100).toFixed(0)+"%";
       sh=`<span class="bs ${s==="UP"?"bu":"bd"}">${s==="UP"?"ВГОРУ":"ВНИЗ"} ${cf}${sc}${m.signal.model_p!=null?` · P${Math.round(m.signal.model_p*100)}`:""}</span>`;
     }else if(m.blocked){
-      sh=`<span class="bs bw" title="Сигнал готовий, але ціна ${m.blocked.price}¢ поза діапазоном ${m.blocked.lo}–${m.blocked.hi}¢">${m.blocked.kind==="nt"?("NO TRADE: "+m.blocked.why+" · чекаю"):m.blocked.kind==="acc"?((m.blocked.mode==="ev"?"немає доказу прибутку ":"історично ")+m.blocked.wr+(m.blocked.unit||"%")+" < "+m.blocked.need+(m.blocked.unit||"%")+" · чекаю"):m.blocked.kind==="none"?"ціна ринку невідома · чекаю":(m.blocked.price+"¢ "+(m.blocked.kind==="low"?"< "+m.blocked.lo:"> "+m.blocked.hi)+"¢ · пропуск")}</span>`;
+      sh=`<span class="bs bw" title="Сигнал очікує проходження фільтра">${m.blocked.kind==="nt"?("NO TRADE: "+m.blocked.why+" · чекаю"):m.blocked.kind==="acc"?(m.blocked.mode==="data"?("недостатньо історії: "+m.blocked.n+"/"+m.blocked.need+" · чекаю"):(m.blocked.mode==="ev"?"немає доказу прибутку ":"історично ")+m.blocked.wr+(m.blocked.unit||"%")+" < "+m.blocked.need+(m.blocked.unit||"%")+" · чекаю"):m.blocked.kind==="none"?"ціна ринку невідома · чекаю":(m.blocked.price+"¢ "+(m.blocked.kind==="low"?"< "+m.blocked.lo:"> "+m.blocked.hi)+"¢ · пропуск")}</span>`;
     }else if(d.seconds_passed>=d.confirm_at&&m.live_side){
       sh=`<span class="bs bw">${m.live_side} ~${(m.live_confidence*100).toFixed(0)}%${m.model_p_up!=null?` · P${Math.round((m.live_side==="UP"?m.model_p_up:1-m.model_p_up)*100)}`:""}</span>`;
     }else if(d.seconds_passed>=d.confirm_at&&m.live_reason){
