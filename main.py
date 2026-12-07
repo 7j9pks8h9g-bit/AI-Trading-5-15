@@ -3801,13 +3801,27 @@ async def lgb_shadow_loop():
 # Every check fails OPEN (no data = no block). Which layers really block: SM_ENFORCE (default rev,vol,news,price).
 # The self-learning layer only RECORDS and REPORTS by default; it blocks only with LEARN_ENFORCE=true and only rules that
 # were confirmed on new data in consecutive checks.
-SM_ENFORCE = {x.strip() for x in os.getenv("SM_ENFORCE", "rev,vol,news,price").split(",") if x.strip()}
+SM_ENFORCE = {x.strip() for x in os.getenv("SM_ENFORCE", "rev,vol").split(",") if x.strip()}
 LEARN_ENFORCE = os.getenv("LEARN_ENFORCE", "false").strip().lower() == "true"
 if LEARN_ENFORCE:
     SM_ENFORCE.add("learn")
 SM_LAYERS = ("rev", "vol", "news", "price", "learn")
 sm_diag = {"enforce": sorted(SM_ENFORCE), "evaluated": 0, "would_block": {k: 0 for k in SM_LAYERS},
            "blocked": {k: 0 for k in SM_LAYERS}, "last_block": None}
+
+
+_sm_seen: set = set()
+
+
+def sm_count(kind: str, layer: str, tf_key: str, symbol: str, start_unix: int) -> None:
+    """Count every (layer, coin, window) once: a waiting signal is re-checked every second and used to be counted every time."""
+    k = (kind, layer, tf_key, symbol, start_unix)
+    if k in _sm_seen:
+        return
+    _sm_seen.add(k)
+    if len(_sm_seen) > 5000:
+        _sm_seen.clear()
+    sm_diag[kind][layer] += 1
 
 
 def _fnum(x, nd: int = 3):
@@ -4053,7 +4067,7 @@ NEWS_JUMP_SEC = float(os.getenv("NEWS_JUMP_SEC", "10"))
 NEWS_JUMP_Z = float(os.getenv("NEWS_JUMP_Z", "6"))               # a move this many times larger than a normal move of the same length = jump
 NEWS_JUMP_MIN_BPS = float(os.getenv("NEWS_JUMP_MIN_BPS", "3"))
 NEWS_COOLDOWN_SEC = float(os.getenv("NEWS_COOLDOWN_SEC", "120"))
-NEWS_VOL_LEVEL = int(os.getenv("NEWS_VOL_LEVEL", "2"))           # volatility monitor level (2 = high) that also counts as "news"
+NEWS_VOL_LEVEL = int(os.getenv("NEWS_VOL_LEVEL", "3"))           # volatility monitor level (2 = high) that also counts as "news"
 NEWS_MARKET_COINS = int(os.getenv("NEWS_MARKET_COINS", "3"))     # this many coins jumped within the cooldown = market-wide shock
 NEWS_BEFORE_MIN = float(os.getenv("NEWS_BEFORE_MIN", "5"))
 NEWS_AFTER_MIN = float(os.getenv("NEWS_AFTER_MIN", "10"))
@@ -4522,7 +4536,7 @@ async def sm_eval(client: httpx.AsyncClient, symbol: str, ws, signal: dict, mode
         wb["learn"] = lg["why"]
     sm_diag["evaluated"] += 1
     for k in wb:
-        sm_diag["would_block"][k] += 1
+        sm_count("would_block", k, tf.key, symbol, start_unix)
     return {"wb": sorted(wb), "why": wb, "feat": feat, "pc": pc if (pc and pc.get("data")) else None,
             "rev": rv, "vf": vf, "news": nw}
 
@@ -4842,7 +4856,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
             hit = [k for k in sm_ctx["wb"] if k in SM_ENFORCE]
             if hit:
                 for k in hit:
-                    sm_diag["blocked"][k] += 1
+                    sm_count("blocked", k, tf.key, symbol, start_unix)
                 why = "; ".join(sm_ctx["why"][k] for k in hit)
                 sm_diag["last_block"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s: {why}"
                 ws.blocked = {"side": signal["side"], "price": 0, "kind": "sm", "why": why, "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"]}
@@ -4891,7 +4905,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         tg_signal(entry, tf.key)
         if is5:            # virtual wallets (and live, via wallet 1) trade only 5m signals
             ctx = build_entry_ctx(symbol, signal["side"], start_unix, seconds_passed, abs(signal.get("lead_bps") or 0.0), tf)
-            if sm_ctx and sm_ctx.get("pc") and sm_ctx["pc"].get("max_px") is not None and PC_ON:
+            if sm_ctx and sm_ctx.get("pc") and sm_ctx["pc"].get("max_px") is not None and PC_ON and "price" in SM_ENFORCE:
                 ctx["pc_max"] = sm_ctx["pc"]["max_px"]       # never pay above the price where the trade still has an edge after fee
             entry["ind"] = _ind_summary(ctx)
             spawn(paper_open(client, symbol, signal["side"], start_unix, p_side, mode, ctx))
