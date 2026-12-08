@@ -1258,6 +1258,10 @@ async def tg_poll_loop():
                             await tg_send(history_summary())
                         elif cmd == "/shadow":
                             await tg_send(nt_report_text())
+                        elif cmd == "/verify":
+                            v = verify_diag
+                            await tg_send(f"🔎 Звірка з результатами Polymarket: перевірено {v['checked']}, збіглось {v['matched']}, виправлено {v['mismatch']}, ще без відповіді {v['unresolved']}."
+                                          + (f"\nОстаннє виправлення: {v['last_mismatch']}" if v["last_mismatch"] else ""))
                         elif cmd == "/learn":
                             await tg_send(learn_report_text())
                         elif cmd == "/filters":
@@ -1278,7 +1282,7 @@ async def tg_poll_loop():
                             await tg_send("🗄 Резервну копію стану збережено і закріплено." if ok else
                                           "⚠️ Не вдалося зберегти копію: " + str(backup_diag["last_error"]))
                         elif cmd in ("/help", "/start"):
-                            await tg_send("Команди:\n/history — уся історія файлом (CSV)\n/stats — коротка статистика\n/backup — зберегти копію стану зараз\n/shadow — що дали б шари NO TRADE\n/filters — розумні фільтри (розворот, об'єм, новини, ціна)\n/learn — звіт самонавчання\n/pause [хв] — пауза на новини, /resume — зняти\n"
+                            await tg_send("Команди:\n/history — уся історія файлом (CSV)\n/stats — коротка статистика\n/backup — зберегти копію стану зараз\n/shadow — що дали б шари NO TRADE\n/filters — розумні фільтри (розворот, об'єм, новини, ціна)\n/learn — звіт самонавчання\n/verify — звірка результатів із Polymarket\n/pause [хв] — пауза на новини, /resume — зняти\n"
                                           "Сигнали й результати приходять автоматично.")
         except asyncio.CancelledError:
             raise
@@ -5174,7 +5178,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
-                         "build": BUILD_TAG, "forecast": {k: {"mode": t.fc_info.get("mode", "prior"), "n": len(t.fc_train), "w": {a: round(b, 3) for a, b in t.fc_w.items()}} for k, t in TFS.items()}, "make_keys": mk_diag, "value_diag": value_diag, "acc_gate": acc_diag, "pyth": pyth_diag, "telegram": tg_diag, "no_trade": {**nt_diag, "regimes": {k.replace("USDT", ""): (v.get("cur") or {}).get("name") for k, v in _reg.items()}}, "lgb_shadow": lgb_diag, "smart": {"enforce": sorted(SM_ENFORCE), **sm_diag, "learn": learn_state["note"], "volume_feed": {k: v for k, v in vf_diag.items() if k != "last_match"}}, "state_backup": {k: v for k, v in backup_diag.items() if k != "last_hash"}, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
+                         "build": BUILD_TAG, "forecast": {k: {"mode": t.fc_info.get("mode", "prior"), "n": len(t.fc_train), "w": {a: round(b, 3) for a, b in t.fc_w.items()}} for k, t in TFS.items()}, "make_keys": mk_diag, "value_diag": value_diag, "acc_gate": acc_diag, "pyth": pyth_diag, "telegram": tg_diag, "no_trade": {**nt_diag, "regimes": {k.replace("USDT", ""): (v.get("cur") or {}).get("name") for k, v in _reg.items()}}, "lgb_shadow": lgb_diag, "verify": verify_diag, "smart": {"enforce": sorted(SM_ENFORCE), **sm_diag, "learn": learn_state["note"], "volume_feed": {k: v for k, v in vf_diag.items() if k != "last_match"}}, "state_backup": {k: v for k, v in backup_diag.items() if k != "last_hash"}, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
                          "feed_source": ("polybolt" if polybolt_healthy() else ("pyth" if pyth_diag["active"] else ("coinbase" if time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15 else "none"))), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
@@ -5875,8 +5879,103 @@ async def dashboard(request):
     return HTMLResponse(HTML_PAGE)
 
 
+# ====================== Official outcome check (r22.6) ======================
+# The bot decides win/loss itself from its own 60 s TWAP of the Chainlink feed. When the window ends almost flat (a fraction of a bp)
+# that can differ from what Polymarket really paid. This loop asks Polymarket for the resolved outcome of every finished window and
+# corrects the record (and tells you in Telegram) when the bot was wrong.
+VERIFY_ON = os.getenv("VERIFY_OUTCOMES", "true").strip().lower() == "true"
+VERIFY_MAX_TRIES = int(os.getenv("VERIFY_MAX_TRIES", "40"))
+verify_diag = {"on": VERIFY_ON, "checked": 0, "matched": 0, "mismatch": 0, "unresolved": 0, "errors": 0, "last_mismatch": None}
+
+
+async def fetch_official_outcome(client: httpx.AsyncClient, coin: str, start_unix: int, tf: TF) -> Optional[str]:
+    """'UP' / 'DOWN' as resolved by Polymarket, None while the market is not closed or the answer is unclear."""
+    r = await client.get("https://gamma-api.polymarket.com/events", params={"slug": f"{coin.lower()}-updown-{tf.key}-{start_unix}"}, timeout=5.0)
+    if r.status_code != 200:
+        return None
+    data = r.json()
+    ev = data[0] if isinstance(data, list) and data else None
+    mk = (ev or {}).get("markets") or []
+    if not mk:
+        return None
+    m0 = mk[0]
+    if m0.get("closed") is not True:                         # a market trading at 99c is not a resolved market
+        return None
+    outs, prs = _json_list(m0.get("outcomes")), _json_list(m0.get("outcomePrices"))
+    if not outs or len(outs) != len(prs):
+        return None
+    vals = [float(x) for x in prs]
+    best = max(range(len(vals)), key=lambda i: vals[i])
+    if vals[best] < 0.99:
+        return None
+    name = str(outs[best]).strip().lower()
+    return "UP" if name == "up" else "DOWN" if name == "down" else None
+
+
+async def verify_cycle(client: httpx.AsyncClient, max_requests: int = 15) -> int:
+    global _full_log_dirty
+    now, done, cache = time.time(), 0, {}
+    for tf in (TF5, TF15):
+        for h in list(tf.signal_history):
+            if done >= max_requests:
+                return done
+            if h.get("result") not in ("win", "loss") or h.get("official") is not None or int(h.get("verify_tries") or 0) >= VERIFY_MAX_TRIES:
+                continue
+            try:
+                su = int(datetime.fromisoformat(str(h["window_start"])).timestamp())
+            except Exception:
+                continue
+            end = su + tf.seconds
+            if now < end + 60 or now > end + 3 * 3600:
+                continue
+            key = (h.get("symbol"), tf.key, su)
+            if key not in cache:
+                h["verify_tries"] = int(h.get("verify_tries") or 0) + 1
+                done += 1
+                try:
+                    cache[key] = await fetch_official_outcome(client, str(h.get("symbol")), su, tf)
+                except Exception as e:
+                    verify_diag["errors"] += 1
+                    logger.debug(f"verify fetch: {e!r}")
+                    cache[key] = None
+            off = cache[key]
+            if off is None:
+                verify_diag["unresolved"] += 1
+                continue
+            h["official"] = off
+            verify_diag["checked"] += 1
+            if off == h.get("actual"):
+                verify_diag["matched"] += 1
+            else:
+                old = h.get("result")
+                h["bot_actual"], h["actual"] = h.get("actual"), off
+                h["result"] = "win" if h.get("side") == off else "loss"
+                h["corrected"] = True
+                verify_diag["mismatch"] += 1
+                verify_diag["last_mismatch"] = f"{h.get('symbol')} {tf.key} {h.get('side')}: бот {old}, Polymarket {off}"
+                logger.warning(f"OUTCOME CORRECTED {verify_diag['last_mismatch']}")
+                if TG_ON:
+                    spawn(tg_send(f"⚠️ Виправлення результату: {h.get('symbol')} {h.get('side')} · {tf.key}. Бот порахував "
+                                  f"{'виграш' if old == 'win' else 'програш'}, а Polymarket закрив {off}. Тепер: "
+                                  f"{'виграш ✅' if h['result'] == 'win' else 'програш ❌'}."))
+            _full_log_dirty = True
+    return done
+
+
+async def verify_loop():
+    async with httpx.AsyncClient(timeout=10.0) as c:
+        while True:
+            await asyncio.sleep(45)
+            try:
+                await verify_cycle(c)
+            except Exception as e:
+                logger.debug(f"verify_loop: {e!r}")
+
+
 async def on_startup():
     history_load()
+    if VERIFY_ON:
+        spawn(supervise("verify", verify_loop))
     spawn(supervise("history_save", history_save_loop))
     if TG_ON:
         spawn(supervise("tg_poll", tg_poll_loop))
