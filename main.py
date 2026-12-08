@@ -53,7 +53,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-BUILD_TAG = "2026-12-07-r22-smart-layer"
+BUILD_TAG = "2026-12-08-r23-acf"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -61,6 +61,19 @@ CALIB_FILE_15 = os.getenv("CALIB_FILE_15", "calib15.json")
 MIN_LEAD_BPS = float(os.getenv("MIN_LEAD_BPS", "10.0"))        # lead filter (was 8 in older versions)
 MIN_MOM_SHORT = float(os.getenv("MIN_MOM_SHORT", "4.0"))        # short momentum confirmation
 MIN_MOM_MED = float(os.getenv("MIN_MOM_MED", "2.5"))          # medium momentum confirmation
+
+# ---- r23: Adaptive Confidence Filter (ACF) — central high-quality gate ----
+# Combines: model probability, historical Wilson lower bound, multi-TF agreement,
+# regime favourability, order-flow / anomaly status. Goal: fewer but higher-quality signals.
+ACF_ON = os.getenv("ACF", "true").strip().lower() in ("on", "1", "true", "yes")
+ACF_ENFORCE = os.getenv("ACF_ENFORCE", "true").strip().lower() in ("on", "1", "true", "yes")
+ACF_MIN_P = float(os.getenv("ACF_MIN_P", "0.90"))              # calibrated / model P(side) lower threshold
+ACF_MIN_WILSON = float(os.getenv("ACF_MIN_WILSON", "0.80"))    # Wilson LB of historical WR (0..1)
+ACF_MIN_N = int(os.getenv("ACF_MIN_N", "30"))                  # min samples for Wilson to count
+ACF_REQUIRE_MTF = os.getenv("ACF_REQUIRE_MTF", "false").strip().lower() in ("on", "1", "true", "yes")
+ACF_Z = float(os.getenv("ACF_Z", "1.645"))                     # 90% one-sided Wilson (1.96 = 95%)
+acf_diag = {"on": ACF_ON, "enforce": ACF_ENFORCE, "evaluated": 0, "passed": 0, "blocked": 0,
+            "no_data": 0, "last_block": None, "last_ok": None}
 
 # Chainlink symbol map for RTDS
 CHAINLINK_SYM = {
@@ -343,6 +356,20 @@ def _model_ms(open_px: Optional[float], price: float, t_now: float, series, T: O
 
 def fee_per_share(p: float) -> float:
     return PAPER_FEE_RATE * (p * (1 - p)) ** 2
+
+
+def wilson_lower_bound(wins: float, n: float, z: float = 1.96) -> float:
+    """Wilson score interval lower bound for a binomial proportion.
+    Used as a statistically honest estimate of true win-rate given limited samples.
+    Formula from the proposal (Adaptive Confidence Filter / statistical reliability)."""
+    if n <= 0:
+        return 0.0
+    p = max(0.0, min(1.0, wins / n))
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    centre = p + z2 / (2.0 * n)
+    margin = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
+    return max(0.0, (centre - margin) / denom)
 
 
 def is_strong_signal(signal: dict) -> bool:
@@ -670,7 +697,16 @@ def _edge_table(tf: TF) -> dict:
     for k, (n, sm, sq, w) in acc.items():
         mean = sm / n
         se = math.sqrt(max(sq / n - mean * mean, 0.0) / n)
-        tab[k] = {"n": n, "pnl": round(mean * 100, 2), "lb": round((mean - STAT_EARLY_Z * se) * 100, 2), "wr": round(w / n * 100, 1)}
+        wr = w / n
+        wlb = wilson_lower_bound(w, n, z=ACF_Z)
+        tab[k] = {
+            "n": n,
+            "pnl": round(mean * 100, 2),
+            "lb": round((mean - STAT_EARLY_Z * se) * 100, 2),
+            "wr": round(wr * 100, 1),
+            "wilson": round(wlb, 4),           # Wilson LB of win-rate (0..1)
+            "wilson_pct": round(wlb * 100, 1),
+        }
     _edge_tab[tf.key] = (now, tab)
     return tab
 
@@ -715,7 +751,7 @@ acc_diag = {"on": ACC_GATE, "mode": ACC_MODE, "min_wr": ACC_MIN_WR, "min_lb": AC
 
 
 def acc_cell(tf: TF, seconds_passed: int, lead_abs: float) -> Optional[dict]:
-    """Recorded stats {n, wr, pnl, lb} for the checkpoint at/below this second and the lead band; None if unknown."""
+    """Recorded stats {n, wr, pnl, lb, wilson} for the checkpoint at/below this second and the lead band; None if unknown."""
     try:
         cps = [c for c in tf.cps if c <= seconds_passed]
         if not cps or not tf.calib:
@@ -729,6 +765,144 @@ def acc_cell(tf: TF, seconds_passed: int, lead_abs: float) -> Optional[dict]:
         return _edge_table(tf).get((cps[-1], band))
     except Exception:
         return None
+
+
+def mtf_confirm(symbol: str, side: str, tf: TF, price: float, open_px: Optional[float]) -> dict:
+    """Multi-timeframe confirmation: does the shorter / longer TF agree on direction?
+    For 5m signals we look at short momentum (proxy for 1m) and the 15m lead if available.
+    For 15m signals we look at the corresponding 5m state."""
+    out = {"ok": True, "agree": [], "disagree": [], "detail": {}}
+    try:
+        if open_px is None or not price:
+            return out
+        # Short-term momentum as 1m proxy (last ~12 ticks ≈ 18s)
+        ws = (tf.state or {}).get(symbol)
+        if ws and len(ws.prices) >= 8:
+            mom = momentum_bps(ws.prices, lookback=min(12, len(ws.prices) - 1))
+            short_side = "UP" if mom > 1.5 else ("DOWN" if mom < -1.5 else None)
+            out["detail"]["short_mom"] = round(mom, 2)
+            if short_side is None:
+                out["agree"].append("short_flat")
+            elif short_side == side:
+                out["agree"].append("short")
+            else:
+                out["disagree"].append("short")
+                out["ok"] = False
+        # Cross-TF: if we are on 5m, check 15m lead; if on 15m, check 5m lead
+        other = TF15 if (tf.key == "5m" and ENABLE_15M) else (TF5 if tf.key == "15m" else None)
+        if other is not None:
+            ows = (other.state or {}).get(symbol)
+            if ows and ows.price_to_beat and ows.prices:
+                o_lead = ((ows.prices[-1] - ows.price_to_beat) / ows.price_to_beat) * 10000
+                o_side = "UP" if o_lead > 3.0 else ("DOWN" if o_lead < -3.0 else None)
+                out["detail"]["other_tf"] = other.key
+                out["detail"]["other_lead"] = round(o_lead, 2)
+                if o_side is None:
+                    out["agree"].append("other_flat")
+                elif o_side == side:
+                    out["agree"].append("other")
+                else:
+                    out["disagree"].append("other")
+                    out["ok"] = False
+    except Exception as e:
+        logger.debug(f"mtf_confirm: {e}")
+    return out
+
+
+def acf_eval(symbol: str, signal: dict, mode: str, tf: TF, seconds_passed: int,
+             price: float, p_side: Optional[float], acc_info: Optional[dict],
+             nt_ctx: Optional[dict], sm_ctx: Optional[dict]) -> dict:
+    """Adaptive Confidence Filter — the main quality gate from the proposal.
+    Returns {ok, reasons, score, details}. When ACF_ENFORCE and not ok → block signal."""
+    reasons_ok, reasons_bad = [], []
+    details: dict = {}
+    score = 0  # 0..5 style checklist
+
+    # 1) Model / forecast probability for the chosen side
+    p = p_side
+    details["p_side"] = None if p is None else round(p, 4)
+    if p is not None and p >= ACF_MIN_P:
+        reasons_ok.append(f"P={p:.1%}≥{ACF_MIN_P:.0%}")
+        score += 1
+    elif p is not None:
+        reasons_bad.append(f"P={p:.1%}<{ACF_MIN_P:.0%}")
+    else:
+        reasons_bad.append("P=немає")
+
+    # 2) Historical Wilson lower bound (statistical reliability of this situation)
+    wilson = None
+    n_hist = 0
+    if acc_info:
+        n_hist = int(acc_info.get("n") or 0)
+        wilson = acc_info.get("wilson")
+        if wilson is None and "wr" in acc_info and n_hist > 0:
+            # fallback if older cell without precomputed wilson
+            wilson = wilson_lower_bound(acc_info["wr"] / 100.0 * n_hist, n_hist, z=ACF_Z)
+        details["wilson"] = None if wilson is None else round(wilson, 4)
+        details["n"] = n_hist
+        if n_hist >= ACF_MIN_N and wilson is not None and wilson >= ACF_MIN_WILSON:
+            reasons_ok.append(f"Wilson={wilson:.1%}≥{ACF_MIN_WILSON:.0%}(n={n_hist})")
+            score += 1
+        elif n_hist >= ACF_MIN_N and wilson is not None:
+            reasons_bad.append(f"Wilson={wilson:.1%}<{ACF_MIN_WILSON:.0%}(n={n_hist})")
+        else:
+            reasons_bad.append(f"історія n={n_hist}<{ACF_MIN_N}")
+    else:
+        reasons_bad.append("історія відсутня")
+        details["wilson"] = None
+        details["n"] = 0
+
+    # 3) Multi-timeframe confirmation
+    open_px = signal.get("open") or (tf.state.get(symbol).price_to_beat if symbol in (tf.state or {}) else None)
+    mtf = mtf_confirm(symbol, signal.get("side") or "", tf, price, open_px)
+    details["mtf"] = mtf
+    if mtf.get("ok"):
+        reasons_ok.append("MTF ok")
+        score += 1
+    else:
+        reasons_bad.append("MTF " + ",".join(mtf.get("disagree") or ["conflict"]))
+        if ACF_REQUIRE_MTF:
+            pass  # will be reflected in ok below
+
+    # 4) Regime favourability (from NO TRADE context)
+    regime = (nt_ctx or {}).get("regime")
+    details["regime"] = regime
+    if regime in ("TREND", "LOW_VOL", None):
+        reasons_ok.append(f"regime={regime or 'n/a'}")
+        score += 1
+    elif regime in ("HIGH_VOL", "RANGE"):
+        reasons_bad.append(f"regime={regime}")
+    else:
+        reasons_ok.append(f"regime={regime}")
+        score += 1
+
+    # 5) No active smart-layer / anomaly blocks (sm_ctx already evaluated)
+    sm_wb = (sm_ctx or {}).get("wb") or []
+    details["sm_wb"] = list(sm_wb)
+    if not sm_wb:
+        reasons_ok.append("no anomaly")
+        score += 1
+    else:
+        reasons_bad.append("sm:" + ",".join(sm_wb))
+
+    # Decision
+    need_mtf = ACF_REQUIRE_MTF and not mtf.get("ok")
+    # Require: high P + (Wilson OK or not enough data yet) + not forced MTF fail
+    p_ok = p is not None and p >= ACF_MIN_P
+    wilson_ok = (n_hist >= ACF_MIN_N and wilson is not None and wilson >= ACF_MIN_WILSON) or (n_hist < ACF_MIN_N)
+    # When we have enough history, Wilson must pass; when we don't, we still require high model P
+    ok = p_ok and wilson_ok and not need_mtf and (score >= 3 or (p_ok and n_hist < ACF_MIN_N))
+
+    return {
+        "ok": bool(ok),
+        "score": score,
+        "reasons_ok": reasons_ok,
+        "reasons_bad": reasons_bad,
+        "details": details,
+        "p_side": details["p_side"],
+        "wilson": details.get("wilson"),
+        "n": details.get("n"),
+    }
 
 
 def _to_ts(v) -> float:
@@ -4861,6 +5035,33 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
                 sm_diag["last_block"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s: {why}"
                 ws.blocked = {"side": signal["side"], "price": 0, "kind": "sm", "why": why, "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"]}
                 return True        # keep watching: a reversal fades, the news calms down, the price may come back to a fair level
+    # ---- r23 Adaptive Confidence Filter (after ACC / NT / Smart, before release) ----
+    acf_ctx = None
+    if signal and ACF_ON and mode != "stat":
+        try:
+            _pu2 = model_prob_up(ws.price_to_beat, price, seconds_passed, ws.series, tf.seconds)
+            _ps2 = None if _pu2 is None else (_pu2 if signal["side"] == "UP" else 1.0 - _pu2)
+            # Prefer the learned forecast probability when available
+            fcx2 = fc_forecast(symbol, ws, tf, price, seconds_passed, start_unix) if FC_ON else None
+            if fcx2 and fcx2.get("p") is not None:
+                _ps2 = fcx2["p"] if signal["side"] == "UP" else (1.0 - fcx2["p"])
+            acf_ctx = acf_eval(symbol, signal, mode, tf, seconds_passed, price, _ps2, acc_info, nt_ctx, sm_ctx)
+            acf_diag["evaluated"] += 1
+            if not acf_ctx.get("ok"):
+                acf_diag["blocked"] += 1
+                why = "; ".join(acf_ctx.get("reasons_bad") or ["ACF fail"])
+                acf_diag["last_block"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s: {why}"
+                if ACF_ENFORCE:
+                    ws.blocked = {"side": signal["side"], "price": 0, "kind": "acf", "why": why,
+                                  "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"],
+                                  "score": acf_ctx.get("score"), "p": acf_ctx.get("p_side"),
+                                  "wilson": acf_ctx.get("wilson")}
+                    return True
+            else:
+                acf_diag["passed"] += 1
+                acf_diag["last_ok"] = f"{symbol.replace('USDT', '')} {tf.key}@{seconds_passed}s score={acf_ctx.get('score')}"
+        except Exception as e:
+            logger.warning(f"acf_eval: {e!r}")
     ws.blocked = None
     if signal:
         gate_px = None
@@ -4888,6 +5089,8 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
             entry["gate_price"] = round(gate_px, 3)       # the ask that the range filter actually saw at the decision
         if acc_info:
             entry["hist_wr"], entry["hist_n"] = acc_info["wr"], acc_info["n"]     # how often this exact situation was right before
+            if "wilson" in acc_info:
+                entry["hist_wilson"] = acc_info["wilson"]
         if nt_ctx:
             entry["nt"] = {"wb": nt_ctx["wb"], "regime": nt_ctx["regime"], "reg_pct": nt_ctx["reg_pct"], "session": nt_ctx["session"],
                            "ob": nt_ctx["ob"]}
@@ -4896,6 +5099,13 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
             entry["feat"] = sm_ctx["feat"]                 # indicators BEFORE the entry: paired with win/loss when the signal closes
             if sm_ctx.get("pc"):
                 entry["pc"] = sm_ctx["pc"]
+        if acf_ctx:
+            entry["acf"] = {
+                "ok": acf_ctx.get("ok"), "score": acf_ctx.get("score"),
+                "p": acf_ctx.get("p_side"), "wilson": acf_ctx.get("wilson"),
+                "n": acf_ctx.get("n"), "ok_reasons": acf_ctx.get("reasons_ok"),
+                "bad_reasons": acf_ctx.get("reasons_bad"),
+            }
         nt_window.setdefault((tf.key, start_unix), []).append((symbol.replace("USDT", ""), signal["side"]))
         if len(nt_window) > 60:
             for _k in sorted(nt_window)[:30]:
@@ -5096,7 +5306,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
-                         "build": BUILD_TAG, "forecast": {k: {"mode": t.fc_info.get("mode", "prior"), "n": len(t.fc_train), "w": {a: round(b, 3) for a, b in t.fc_w.items()}} for k, t in TFS.items()}, "make_keys": mk_diag, "value_diag": value_diag, "acc_gate": acc_diag, "pyth": pyth_diag, "telegram": tg_diag, "no_trade": {**nt_diag, "regimes": {k.replace("USDT", ""): (v.get("cur") or {}).get("name") for k, v in _reg.items()}}, "lgb_shadow": lgb_diag, "smart": {"enforce": sorted(SM_ENFORCE), **sm_diag, "learn": learn_state["note"], "volume_feed": {k: v for k, v in vf_diag.items() if k != "last_match"}}, "state_backup": {k: v for k, v in backup_diag.items() if k != "last_hash"}, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
+                         "build": BUILD_TAG, "forecast": {k: {"mode": t.fc_info.get("mode", "prior"), "n": len(t.fc_train), "w": {a: round(b, 3) for a, b in t.fc_w.items()}} for k, t in TFS.items()}, "make_keys": mk_diag, "value_diag": value_diag, "acc_gate": acc_diag, "acf": acf_diag, "pyth": pyth_diag, "telegram": tg_diag, "no_trade": {**nt_diag, "regimes": {k.replace("USDT", ""): (v.get("cur") or {}).get("name") for k, v in _reg.items()}}, "lgb_shadow": lgb_diag, "smart": {"enforce": sorted(SM_ENFORCE), **sm_diag, "learn": learn_state["note"], "volume_feed": {k: v for k, v in vf_diag.items() if k != "last_match"}}, "state_backup": {k: v for k, v in backup_diag.items() if k != "last_hash"}, "feed_ok": (polybolt_healthy() or bool(pyth_diag["active"]) or (time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15)),
                          "feed_source": ("polybolt" if polybolt_healthy() else ("pyth" if pyth_diag["active"] else ("coinbase" if time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15 else "none"))), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},

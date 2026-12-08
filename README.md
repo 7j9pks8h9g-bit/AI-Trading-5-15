@@ -124,3 +124,30 @@ CSV (/history) має колонки f_* з показниками перед в
 NEWS_VOL_LEVEL=3 (лише екстремальна волатильність). Ліміт «вигідної ціни» для гаманців і живого ордера діє лише коли price є в SM_ENFORCE.
 Лічильники /filters тепер рахують кожен сигнал один раз на вікно.
 Повернути суворіше: SM_ENFORCE=rev,vol,news,price.
+
+## r23: Adaptive Confidence Filter (ACF)
+
+Головний якісний гейт за ідеєю з математичної пропозиції: менше сигналів, вища статистична надійність.
+
+Після ACC / NO TRADE / Smart Layer, перед випуском сигналу:
+
+1. **Модельна ймовірність** P(side) ≥ ACF_MIN_P (за замовчуванням 0.90). Береться з learned forecast, інакше з random-walk model.
+2. **Wilson lower bound** історичного WR для цієї секунди + розміру lead ≥ ACF_MIN_WILSON (0.80) при n ≥ ACF_MIN_N (30). Якщо історії ще мало — гейт не блокує через Wilson, але вимагає високе P.
+3. **Multi-timeframe confirmation** — короткий momentum і lead іншого TF (5m↔15m). За замовчуванням лише інформує; ACF_REQUIRE_MTF=true робить обов'язковим.
+4. **Режим ринку** і відсутність активних smart-аномалій (rev/vol/news) додають бали.
+
+Сигнал проходить, коли score достатній і ключові умови виконані. У сигналі з'являється поле `acf` (score, p, wilson, reasons). Стан: `/health` → `acf`.
+
+Налаштування (див. .env.example):
+- ACF=true / ACF_ENFORCE=true|false (shadow)
+- ACF_MIN_P=0.90, ACF_MIN_WILSON=0.80, ACF_MIN_N=30
+- ACF_REQUIRE_MTF=false, ACF_Z=1.645
+
+Що ще не реалізовано з повної пропозиції (потребує sklearn/lightgbm і значного рефакторингу):
+- Повний Isotonic/Platt Scaling як окремий калібратор
+- Ensemble з кількох незалежних моделей (LightGBM + XGBoost + LogReg)
+- Окремі моделі на кожну монету
+- Повний walk-forward pipeline з жорстким розділенням вікон
+- Probability of Touch vs Close
+
+Ці пункти можна додати наступними релізами.
