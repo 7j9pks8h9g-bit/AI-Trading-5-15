@@ -53,7 +53,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-BUILD_TAG = "2026-12-09-r25-futures-chainlink-close"
+BUILD_TAG = "2026-12-09-r26-hd-forecasts-1h-1d"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -1075,6 +1075,197 @@ def futures_payload():
         "trades": p["trades"][:100],
     }
 
+
+# ====================== 1H / 1D forecasts (Binance closed candles + Chainlink live price) ======================
+# Separate from Polymarket 5m/15m. Model: EMA crossover + RSI + candle impulse on closed klines.
+# Live price shown from the same Chainlink feed as 5m when available.
+HD_COINS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"]
+HD_INTERVAL = {"1h": "1h", "1d": "1d"}
+_hd_cache: Dict[str, dict] = {}  # key "coin:tf" -> {ts, payload}
+_hd_cache_ttl = {"1h": 60, "1d": 180}
+
+
+def _ema(values: List[float], period: int) -> List[Optional[float]]:
+    out: List[Optional[float]] = [None] * len(values)
+    if len(values) < period or period < 1:
+        return out
+    k = 2.0 / (period + 1)
+    s = sum(values[:period]) / period
+    out[period - 1] = s
+    for i in range(period, len(values)):
+        s = values[i] * k + s * (1 - k)
+        out[i] = s
+    return out
+
+
+def _rsi(closes: List[float], period: int = 14) -> Optional[float]:
+    if len(closes) < period + 1:
+        return None
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        gains.append(max(d, 0.0))
+        losses.append(max(-d, 0.0))
+    if len(gains) < period:
+        return None
+    avg_g = sum(gains[-period:]) / period
+    avg_l = sum(losses[-period:]) / period
+    if avg_l <= 1e-12:
+        return 100.0
+    rs = avg_g / avg_l
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+async def _fetch_binance_klines(client: httpx.AsyncClient, symbol: str, interval: str, limit: int = 120) -> List[dict]:
+    """Closed Binance Spot klines. symbol like BTCUSDT."""
+    url = "https://api.binance.com/api/v3/klines"
+    r = await client.get(url, params={"symbol": symbol, "interval": interval, "limit": limit}, timeout=12.0)
+    r.raise_for_status()
+    rows = r.json()
+    out = []
+    now_ms = int(time.time() * 1000)
+    for row in rows:
+        # skip the still-open candle
+        close_time = int(row[6])
+        if close_time >= now_ms:
+            continue
+        out.append({
+            "open": float(row[1]),
+            "high": float(row[2]),
+            "low": float(row[3]),
+            "close": float(row[4]),
+            "volume": float(row[5]),
+            "close_time": close_time,
+        })
+    return out
+
+
+def _hd_signal_from_klines(klines: List[dict]) -> dict:
+    """EMA(9/21) + RSI(14) + last-candle impulse → UP / DOWN / WAIT."""
+    if len(klines) < 30:
+        return {"side": "WAIT", "confidence": 0, "rsi": None, "reason": "мало свічок"}
+    closes = [k["close"] for k in klines]
+    ema_f = _ema(closes, 9)
+    ema_s = _ema(closes, 21)
+    rsi = _rsi(closes, 14)
+    if ema_f[-1] is None or ema_s[-1] is None or rsi is None:
+        return {"side": "WAIT", "confidence": 0, "rsi": rsi, "reason": "індикатори не готові"}
+
+    last = klines[-1]
+    prev = klines[-2]
+    impulse_bps = (last["close"] - prev["close"]) / prev["close"] * 10000.0
+    trend_up = ema_f[-1] > ema_s[-1]
+    trend_dn = ema_f[-1] < ema_s[-1]
+    # previous bar crossover hint
+    cross_up = ema_f[-2] is not None and ema_s[-2] is not None and ema_f[-2] <= ema_s[-2] and ema_f[-1] > ema_s[-1]
+    cross_dn = ema_f[-2] is not None and ema_s[-2] is not None and ema_f[-2] >= ema_s[-2] and ema_f[-1] < ema_s[-1]
+
+    score = 0.0
+    if trend_up:
+        score += 1.0
+    if trend_dn:
+        score -= 1.0
+    if cross_up:
+        score += 0.8
+    if cross_dn:
+        score -= 0.8
+    if rsi >= 55:
+        score += 0.5
+    elif rsi <= 45:
+        score -= 0.5
+    if rsi >= 70:
+        score -= 0.3  # overbought caution for UP
+    if rsi <= 30:
+        score += 0.3  # oversold support for UP bias dampened for DOWN
+    if impulse_bps > 15:
+        score += 0.4
+    elif impulse_bps < -15:
+        score -= 0.4
+
+    conf = min(95, int(round(abs(score) / 3.0 * 100)))
+    if abs(score) < 0.9 or conf < 35:
+        side = "WAIT"
+        conf = 0
+    elif score > 0:
+        side = "UP"
+    else:
+        side = "DOWN"
+
+    return {
+        "side": side,
+        "confidence": conf if side != "WAIT" else 0,
+        "rsi": round(rsi, 1),
+        "ema_fast": round(ema_f[-1], 6),
+        "ema_slow": round(ema_s[-1], 6),
+        "impulse_bps": round(impulse_bps, 1),
+        "close": last["close"],
+        "reason": "",
+    }
+
+
+async def hd_forecasts(tf: str = "1h") -> dict:
+    """Build 1h or 1d forecast cards for all HD_COINS."""
+    tf = "1d" if tf == "1d" else "1h"
+    interval = HD_INTERVAL[tf]
+    ttl = _hd_cache_ttl[tf]
+    now = time.time()
+    results = []
+    async with httpx.AsyncClient(headers={"User-Agent": "Mozilla/5.0"}) as client:
+        for coin in HD_COINS:
+            key = f"{coin}:{tf}"
+            cached = _hd_cache.get(key)
+            if cached and now - cached["ts"] < ttl:
+                results.append(cached["payload"])
+                continue
+            symbol = coin + "USDT"
+            try:
+                kl = await _fetch_binance_klines(client, symbol, interval, limit=120)
+                sig = _hd_signal_from_klines(kl)
+                # live price from same Chainlink feed as 5m when fresh
+                cl = live_chainlink.get(symbol)
+                cl_ts = live_chainlink_ts.get(symbol)
+                cl_ok = cl is not None and cl_ts is not None and (time.monotonic() - cl_ts) < CL_FRESH_SEC
+                payload = {
+                    "coin": coin,
+                    "tf": tf,
+                    "side": sig["side"],
+                    "confidence": sig["confidence"],
+                    "rsi": sig.get("rsi"),
+                    "impulse_bps": sig.get("impulse_bps"),
+                    "close": sig.get("close"),  # last closed candle
+                    "price": float(cl) if cl_ok else sig.get("close"),
+                    "price_source": "chainlink" if cl_ok else "binance_close",
+                    "error": None,
+                }
+            except Exception as e:
+                payload = {
+                    "coin": coin,
+                    "tf": tf,
+                    "side": "WAIT",
+                    "confidence": 0,
+                    "rsi": None,
+                    "impulse_bps": None,
+                    "close": None,
+                    "price": None,
+                    "price_source": None,
+                    "error": "Дані тимчасово недоступні",
+                }
+                logger.warning(f"hd forecast {coin} {tf}: {e}")
+            _hd_cache[key] = {"ts": now, "payload": payload}
+            results.append(payload)
+    return {
+        "tf": tf,
+        "updated": datetime.now(timezone.utc).isoformat(),
+        "items": results,
+        "note": "Прогноз за закритими свічками Binance Spot (EMA, RSI, імпульс). Поточна ціна — Chainlink (той самий feed, що 5/15), якщо свіжий; інакше close останньої свічки. Не Polymarket UP/DOWN.",
+    }
+
+
+async def api_hd_forecast(request):
+    tf = (request.query_params.get("tf") or "1h").lower()
+    if tf not in ("1h", "1d"):
+        tf = "1h"
+    return JSONResponse(await hd_forecasts(tf))
 
 
 def _paper_default(name: str = "") -> dict:
@@ -5577,12 +5768,23 @@ header{padding-right:52px}
     <div class="panel"><div class="pt"><span>Відкриті та завершені угоди</span></div><div id="futtrades"></div></div>
   </div>
 </div>
+<div class="sheet" id="vhd">
+  <h3>Прогнози · 1 година / 1 день</h3>
+  <div class="scroll">
+    <div class="ctabs" id="hdtabs" style="margin-bottom:10px">
+      <button data-t="1h" class="on">1 година</button><button data-t="1d">1 день</button>
+    </div>
+    <div style="font-size:.72rem;color:var(--muted);margin-bottom:10px" id="hdmeta">Оновлення…</div>
+    <div id="hdlist"></div>
+    <div style="font-size:.68rem;color:var(--muted);line-height:1.5;margin-top:12px">Прогноз розраховується за закритими свічками Binance Spot: EMA, RSI та імпульс ціни. Це окрема модель для 1H/1D, не Polymarket-модель 5/15 хв. Поточна ціна — Chainlink (той самий live feed, що й 5/15), якщо свіжий. UP/DOWN — оцінка напрямку наступного періоду, WAIT означає недостатньо чіткий сигнал. Не є гарантією руху ціни.</div>
+  </div>
+</div>
 <div class="sheet" id="vchart">
   <div class="ctabs" id="ktabs"><button data-s="BTC">BTC</button><button data-s="ETH">ETH</button><button data-s="SOL">SOL</button><button data-s="XRP">XRP</button><button data-s="DOGE">DOGE</button><button data-s="BNB">BNB</button><button data-s="HYPE">HYPE</button></div>
   <div id="tvbox" style="flex:1;min-height:0;margin-bottom:8px;border-radius:12px;overflow:hidden;background:#0b0b0c"></div>
   <div style="font-size:.68rem;color:var(--muted);margin-bottom:8px">TradingView · Bitstamp, 5 хв. Це не Chainlink: ціна може відрізнятись на кілька bps від тієї, за якою рахується Polymarket.</div>
 </div>
-<nav class="bnav"><button id="nv1" class="on">📈<span>Сигнали</span></button><button id="nv6">⏱️<span>15 хв</span></button><button id="nv4">💰<span>Віртуал</span></button><button id="nv7">📉<span>Трейдинг</span></button><button id="nv5">📊<span>Графік</span></button></nav>
+<nav class="bnav"><button id="nv1" class="on">📈<span>Сигнали</span></button><button id="nv6">⏱️<span>15 хв</span></button><button id="nv4">💰<span>Віртуал</span></button><button id="nv7">📉<span>Трейдинг</span></button><button id="nv8">🕐<span>1Г / 1Д</span></button><button id="nv5">📊<span>Графік</span></button></nav>
 <script>
 const S=["BTC","ETH","SOL","XRP","DOGE","BNB","HYPE"];
 const dp=n=>({XRP:4,DOGE:6,BNB:4,HYPE:4})[n]||2;      // the same decimals the market page shows
@@ -6055,21 +6257,55 @@ for(const sx of ["","15"]){
       save_image:false,calendar:false,details:false,hotlist:false,withdateranges:false,support_host:'https://www.tradingview.com'});
     box.firstChild.appendChild(s);
   }
+  let hdtf='1h';
+  async function loadHD(){
+    try{
+      const d=await (await fetch('/api/hd_forecast?tf='+hdtf)).json();
+      const meta=document.getElementById('hdmeta');
+      const t=d.updated?new Date(d.updated).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
+      meta.textContent='Оновлено: '+t+' · напрямок: Binance Spot; ціна: live feed 5/15 (Chainlink)';
+      document.querySelectorAll('#hdtabs button').forEach(b=>b.classList.toggle('on',b.dataset.t===hdtf));
+      const list=document.getElementById('hdlist');
+      list.innerHTML=(d.items||[]).map(it=>{
+        const side=it.side||'WAIT';
+        const col=side==='UP'?'var(--up)':(side==='DOWN'?'var(--down)':'var(--muted)');
+        const conf=it.confidence!=null?it.confidence:0;
+        const rsi=it.rsi!=null?it.rsi:'—';
+        const err=it.error?'<div style="color:var(--muted);margin-top:4px">'+esc(it.error)+'</div>':'';
+        const px=it.price!=null?f(it.price,dp(it.coin)):'—';
+        const src=it.price_source==='chainlink'?'Chainlink':'—';
+        return `<div class="panel" style="margin-bottom:8px;padding:12px 14px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <b style="font-size:1rem">${esc(it.coin)}</b>
+            <b style="color:${col}">— ${side}</b>
+          </div>
+          <div style="color:var(--muted);font-size:.78rem;margin-top:6px">Впевненість ${conf}% · ${src} · RSI ${rsi}</div>
+          <div style="color:var(--muted);font-size:.78rem;margin-top:2px">Ціна ${px}${it.impulse_bps!=null?' · імп. '+it.impulse_bps+' bps':''}</div>
+          ${err}
+        </div>`;
+      }).join('')||'<div style="color:var(--muted)">Немає даних</div>';
+    }catch(e){
+      document.getElementById('hdlist').innerHTML='<div style="color:var(--muted)">Помилка завантаження</div>';
+    }
+  }
   function show(v){
     document.getElementById('vpap').classList.toggle('open',v==='pap');
     document.getElementById('vchart').classList.toggle('open',v==='chart');
     document.getElementById('v15').classList.toggle('open',v==='t15');
     document.getElementById('vfut').classList.toggle('open',v==='fut');
+    document.getElementById('vhd').classList.toggle('open',v==='hd');
     document.getElementById('nv6').className=v==='t15'?'on':'';
     document.getElementById('nv1').className=v==='main'?'on':'';
     document.getElementById('nv4').className=v==='pap'?'on':'';
     document.getElementById('nv5').className=v==='chart'?'on':'';
     document.getElementById('nv7').className=v==='fut'?'on':'';
+    document.getElementById('nv8').className=v==='hd'?'on':'';
     clearInterval(timer);clearInterval(ctimer);
     if(v==='pap'){loadP();timer=setInterval(loadP,4000)}
     else if(v==='fut'){loadFutures();timer=setInterval(loadFutures,2000)}
     else if(v==='chart'){loadChart()}
     else if(v==='t15'){refresh('15');loadCal('15');timer=setInterval(()=>refresh('15'),2000);ctimer=setInterval(()=>loadCal('15'),30000)}
+    else if(v==='hd'){loadHD();timer=setInterval(loadHD,30000)}
     else window.scrollTo(0,0);
   }
   document.getElementById('nv1').onclick=()=>show('main');
@@ -6077,6 +6313,8 @@ for(const sx of ["","15"]){
   document.getElementById('nv5').onclick=()=>show('chart');
   document.getElementById('nv7').onclick=()=>show('fut');
   document.getElementById('nv6').onclick=()=>show('t15');
+  document.getElementById('nv8').onclick=()=>show('hd');
+  document.getElementById('hdtabs').onclick=e=>{const t=e.target.dataset&&e.target.dataset.t;if(t){hdtf=t;loadHD()}};
   const FE=id=>document.getElementById(id);
   let fcoins={}, fcfg=null, fperiods=['5m'];
   async function loadFutures(){
@@ -6124,7 +6362,7 @@ for(const sx of ["","15"]){
   };
   FE('futsave').onclick=saveFutures;
   FE('futclose').onclick=async()=>{
-    if(!confirm('Закрити всі відкриті ф\\'ючерсні угоди за поточною ціною Chainlink (той самий feed, що й 5 хв)?'))return;
+    if(!confirm("Закрити всі відкриті угоди за ціною Polymarket/Chainlink (як 5 хв)?"))return;
     await fetch('/api/futures/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({force_close:true})});
     loadFutures();
   };
@@ -6569,6 +6807,7 @@ app = Starlette(
         Route("/api/paper/reset", api_paper_reset, methods=["POST"]),
         Route("/api/futures", api_futures),
         Route("/api/futures/config", api_futures_config, methods=["POST"]),
+        Route("/api/hd_forecast", api_hd_forecast),
         Route("/api/live", api_live),
         Route("/api/calib", api_calib),
         Route("/api/forecast_stats", api_forecast_stats),
