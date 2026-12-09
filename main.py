@@ -53,7 +53,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-BUILD_TAG = "2026-12-09-r24-1h-1d-forecasts"
+BUILD_TAG = "2026-12-09-r24-futures-paper-multiperiod"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -854,14 +854,22 @@ PAPER_MODEL_HAIRCUT = 0.02   # safety haircut on the model probability
 PAPER_KELLY_CAP = 0.10       # never stake more than 10% of balance
 PAPER_N = 3                  # number of virtual wallets (each has its own settings, balance and history)
 
-# ====================== Crypto futures paper trading (selectable horizons) ======================
+# ====================== Crypto futures paper trading (5m / 15m DOWN signals) ======================
 FUTURES_FILE = os.getenv("FUTURES_FILE", "futures_paper_state.json")
 FUTURES_COINS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"]
-FUTURES_TF_SECONDS = {"5m": 300, "15m": 900, "1h": 3600, "1d": 86400}
-futures_paper = {"enabled": True, "balance": 30.0, "initial_balance": 30.0,
-                 "margin": 30.0, "leverage": 100.0, "timeframes": ["15m"],
-                 "coins": {c: True for c in FUTURES_COINS}, "trades": [], "next_id": 1,
-                 "opened_windows": []}
+FUTURES_PERIODS = {"5m": 300, "15m": 900}  # period key -> seconds
+futures_paper = {
+    "enabled": True,
+    "balance": 30.0,
+    "initial_balance": 30.0,
+    "margin": 30.0,
+    "leverage": 100.0,
+    "periods": ["5m"],          # which signal windows open a SHORT (user can enable several)
+    "coins": {c: True for c in FUTURES_COINS},
+    "trades": [],
+    "next_id": 1,
+    "opened_windows": [],
+}
 
 def futures_save():
     try:
@@ -877,67 +885,128 @@ def futures_load():
         with open(FUTURES_FILE) as f:
             d = json.load(f)
         if isinstance(d, dict):
-            for k in ("enabled", "balance", "initial_balance", "margin", "leverage", "trades", "next_id", "opened_windows"):
-                if k in d: futures_paper[k] = d[k]
-            selected = d.get("timeframes", ["15m"])
-            futures_paper["timeframes"] = [x for x in selected if x in FUTURES_TF_SECONDS] or ["15m"]
+            for k in ("enabled", "balance", "initial_balance", "margin", "leverage",
+                      "trades", "next_id", "opened_windows", "periods"):
+                if k in d:
+                    futures_paper[k] = d[k]
             futures_paper["coins"] = {c: bool((d.get("coins") or {}).get(c, True)) for c in FUTURES_COINS}
+            # normalize periods
+            raw = futures_paper.get("periods") or ["5m"]
+            if isinstance(raw, str):
+                raw = [raw]
+            futures_paper["periods"] = [p for p in raw if p in FUTURES_PERIODS] or ["5m"]
+            # migrate old trades that had hardcoded 900s closes_at but no period field
+            for t in futures_paper.get("trades") or []:
+                if "period" not in t:
+                    # best-effort: if closes_at - window_start ≈ 300 → 5m, else 15m
+                    try:
+                        dur = int(t.get("closes_at", 0)) - int(t.get("window_start", 0))
+                    except Exception:
+                        dur = 900
+                    t["period"] = "5m" if 250 <= dur <= 350 else "15m"
+                    t["period_sec"] = FUTURES_PERIODS[t["period"]]
     except FileNotFoundError:
         pass
     except Exception as e:
         logger.warning(f"futures paper load failed: {e}")
 
-def futures_open_short(coin: str, entry: float, start_unix: int, tf_key: str = "15m"):
+def futures_open_short(coin: str, entry: float, start_unix: int, period: str = "15m"):
+    """Open a paper SHORT on a DOWN signal for the given period (5m or 15m)."""
     p = futures_paper
-    tf_seconds = FUTURES_TF_SECONDS.get(tf_key)
-    key = f"{coin}:{tf_key}:{start_unix}"
-    if (not tf_seconds or tf_key not in p.get("timeframes", ["15m"]) or not p["enabled"]
-            or not p["coins"].get(coin, False) or entry <= 0 or key in p["opened_windows"]):
+    period = period if period in FUTURES_PERIODS else "15m"
+    period_sec = FUTURES_PERIODS[period]
+    key = f"{coin}:{start_unix}:{period}"
+    if not p["enabled"] or not p["coins"].get(coin, False) or entry <= 0:
         return
-    if any(t["status"] == "open" and t["coin"] == coin and t.get("timeframe", "15m") == tf_key for t in p["trades"]):
+    if period not in (p.get("periods") or []):
+        return
+    if key in p["opened_windows"]:
+        return
+    # one open position per coin (any period) at a time — keeps margin simple
+    if any(t["status"] == "open" and t["coin"] == coin for t in p["trades"]):
         return
     margin = min(float(p["margin"]), float(p["balance"]))
-    if margin <= 0: return
+    if margin <= 0:
+        return
     lev = max(1.0, min(125.0, float(p["leverage"])))
+    notional = margin * lev
+    qty = notional / entry
+    # SHORT liquidation roughly at entry * (1 + 1/lev - maintenance)
+    liq = round(entry * (1.0 + max(0.001, 1.0 / lev - 0.005)), 8)
+    now = int(time.time())
+    # close at the end of the signal window the trade was opened in
+    closes_at = int(start_unix) + period_sec
     p["balance"] = round(p["balance"] - margin, 8)
-    p["trades"].insert(0, {"id": p["next_id"], "coin": coin, "side": "SHORT", "timeframe": tf_key, "entry": entry,
-        "mark": entry, "margin": margin, "leverage": lev, "notional": margin * lev,
-        "qty": margin * lev / entry, "liq_price": round(entry * (1.0 + max(0.001, 1.0 / lev - 0.005)), 8),
-        "window_start": start_unix, "opened_at": int(time.time()),
-        "closes_at": start_unix + tf_seconds, "status": "open", "pnl": 0.0})
+    p["trades"].insert(0, {
+        "id": p["next_id"],
+        "coin": coin,
+        "side": "SHORT",
+        "period": period,
+        "period_sec": period_sec,
+        "entry": entry,
+        "mark": entry,
+        "margin": margin,
+        "leverage": lev,
+        "notional": notional,
+        "qty": qty,
+        "liq_price": liq,
+        "window_start": int(start_unix),
+        "opened_at": now,
+        "closes_at": closes_at,
+        "status": "open",
+        "pnl": 0.0,
+        "unrealized_pnl": 0.0,
+    })
     p["next_id"] += 1
     p["opened_windows"].append(key)
     p["opened_windows"] = p["opened_windows"][-500:]
     futures_save()
-    logger.info(f"FUTURES PAPER SHORT {coin} tf={tf_key} entry={entry} margin={margin} lev={lev}x")
+    logger.info(
+        f"FUTURES PAPER SHORT {coin} {period} entry={entry} margin={margin} lev={lev}x "
+        f"closes_at={closes_at} (in {max(0, closes_at - now)}s)"
+    )
 
 def futures_mark_and_settle():
+    """Mark open positions to live Chainlink price and close when window ends or liquidated."""
     p = futures_paper
     now = time.time()
     changed = False
     for t in p["trades"]:
-        if t["status"] != "open": continue
-        sym = t["coin"] + "USDT"
-        px = live_chainlink.get(sym)
-        tick_ts = live_chainlink_ts.get(sym)
-        fresh = tick_ts is not None and time.monotonic() - tick_ts <= CL_FRESH_SEC
-        if px and px > 0 and fresh:
+        if t["status"] != "open":
+            continue
+        # ensure period_sec exists (migration)
+        if "period_sec" not in t:
+            t["period_sec"] = FUTURES_PERIODS.get(t.get("period", "15m"), 900)
+            if not t.get("closes_at"):
+                t["closes_at"] = int(t.get("window_start", now)) + t["period_sec"]
+        px = live_chainlink.get(t["coin"] + "USDT")
+        if px and px > 0:
             t["mark"] = float(px)
-            raw = (t["entry"] - px) / t["entry"] * t["notional"]
-            liq = float(t.get("liq_price") or (t["entry"] * (1.0 + 1.0 / t["leverage"])))
-            liquidated = px >= liq
-            t["unrealized_pnl"] = round(-t["margin"] if liquidated else max(-t["margin"], raw), 4)
-            if liquidated or now >= t["closes_at"]:
-                pnl = -t["margin"] if liquidated else max(-t["margin"], raw)
-                t["exit"] = liq if liquidated else float(px)
-                t["pnl"] = round(pnl, 4)
-                t["status"] = "liquidated" if liquidated else ("win" if pnl > 0 else ("loss" if pnl < 0 else "flat"))
-                t["closed_at"] = int(now)
-                p["balance"] = round(p["balance"] + t["margin"] + pnl, 8)
-                changed = True
-        else:
+        # always recompute unrealized from current mark (even if feed is briefly stale we keep last mark)
+        mark = float(t.get("mark") or t["entry"])
+        if mark <= 0:
             t["unrealized_pnl"] = 0.0
-    if changed: futures_save()
+            continue
+        raw = (t["entry"] - mark) / t["entry"] * t["notional"]
+        liq = float(t.get("liq_price") or (t["entry"] * (1.0 + 1.0 / t["leverage"])))
+        liquidated = mark >= liq
+        t["unrealized_pnl"] = round(-t["margin"] if liquidated else max(-t["margin"], raw), 4)
+        # time-based close: use closes_at (end of the signal window)
+        should_close = liquidated or now >= float(t["closes_at"])
+        if should_close:
+            pnl = -t["margin"] if liquidated else max(-t["margin"], raw)
+            t["exit"] = liq if liquidated else mark
+            t["pnl"] = round(pnl, 4)
+            t["status"] = "liquidated" if liquidated else ("win" if pnl > 0 else ("loss" if pnl < 0 else "flat"))
+            t["closed_at"] = int(now)
+            p["balance"] = round(p["balance"] + t["margin"] + pnl, 8)
+            changed = True
+            logger.info(
+                f"FUTURES PAPER CLOSE {t['coin']} {t.get('period','?')} status={t['status']} "
+                f"pnl={t['pnl']} exit={t['exit']}"
+            )
+    if changed:
+        futures_save()
 
 def futures_payload():
     futures_mark_and_settle()
@@ -946,12 +1015,21 @@ def futures_payload():
     opened = [t for t in p["trades"] if t["status"] == "open"]
     unreal = sum(float(t.get("unrealized_pnl", 0)) for t in opened)
     reserved = sum(float(t["margin"]) for t in opened)
-    return {"config": {k: p[k] for k in ("enabled", "margin", "leverage", "coins", "balance", "initial_balance", "timeframes")},
-            "account": {"balance": round(p["balance"], 2), "equity": round(p["balance"] + reserved + unreal, 2),
-                        "available": round(p["balance"], 2), "unrealized": round(unreal, 2),
-                        "realized": round(sum(float(t.get("pnl", 0)) for t in closed), 2),
-                        "open": len(opened), "closed": len(closed)},
-            "trades": p["trades"][:100]}
+    return {
+        "config": {
+            k: p[k] for k in ("enabled", "margin", "leverage", "coins", "balance", "initial_balance", "periods")
+        },
+        "account": {
+            "balance": round(p["balance"], 2),
+            "equity": round(p["balance"] + reserved + unreal, 2),
+            "available": round(p["balance"], 2),
+            "unrealized": round(unreal, 2),
+            "realized": round(sum(float(t.get("pnl", 0)) for t in closed), 2),
+            "open": len(opened),
+            "closed": len(closed),
+        },
+        "trades": p["trades"][:100],
+    }
 
 
 
@@ -5085,9 +5163,9 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         ws.last_signal = entry
         signal_history.insert(0, entry)
         tg_signal(entry, tf.key)
-        if signal.get("side") == "DOWN" and tf.key in ("5m", "15m"):
-            # Entry and mark use the same Polymarket Chainlink feed as the 5m/15m dashboard.
-            futures_open_short(symbol.replace("USDT", ""), float(price), start_unix, tf.key)
+        # Futures paper: open SHORT on DOWN for any enabled period that matches this TF
+        if signal.get("side") == "DOWN" and tf is not None:
+            futures_open_short(symbol.replace("USDT", ""), float(price), start_unix, period=tf.key)
         if is5:            # virtual wallets (and live, via wallet 1) trade only 5m signals
             ctx = build_entry_ctx(symbol, signal["side"], start_unix, seconds_passed, abs(signal.get("lead_bps") or 0.0), tf)
             if sm_ctx and sm_ctx.get("pc") and sm_ctx["pc"].get("max_px") is not None and PC_ON and "price" in SM_ENFORCE:
@@ -5126,8 +5204,8 @@ async def price_loop(tf: Optional[TF] = None):
                     elif r:
                         any_ok = True
                 tf.error = None if any_ok else ("Chainlink: немає свіжих цін — " + feed_problem())
-                if tf is TF15:
-                    futures_mark_and_settle()
+                # settle futures on every tick of every TF loop so 5m positions close on time
+                futures_mark_and_settle()
                 await asyncio.sleep(1.5)      # keep 1.5s: momentum thresholds are tuned for this tick spacing
             except asyncio.CancelledError:
                 raise
@@ -5430,7 +5508,7 @@ header{padding-right:52px}
   <h3>Ф'ючерси · Paper Trading</h3>
   <div class="scroll">
     <div class="panel">
-      <div class="pt"><span>Баланс і результат</span><span id="futstatus">авто · 15 хв</span></div>
+      <div class="pt"><span>Баланс і результат</span><span id="futstatus">авто увімкнено</span></div>
       <div class="top">
         <div class="ac"><div class="an">Баланс</div><div class="ap" id="futbal">—</div></div>
         <div class="ac"><div class="an">Equity</div><div class="ap" id="futeq">—</div></div>
@@ -5438,8 +5516,10 @@ header{padding-right:52px}
         <div class="ac"><div class="an">Відкриті</div><div class="ap" id="futopen">—</div></div>
       </div>
       <div class="prow"><label>Автоматичний Paper Trading</label><button class="pbtn" id="futen">УВІМК</button></div>
-      <div style="font-size:.72rem;color:var(--muted);margin:7px 0 4px">Час угоди — можна вибрати кілька періодів:</div>
-      <div class="ctabs" id="futtfs"><button data-ftf="5m">5 хв</button><button data-ftf="15m">15 хв</button><button data-ftf="1h">1 година</button><button data-ftf="1d">1 день</button></div>
+      <div class="prow"><label>Час угоди — можна вибрати кілька періодів:</label></div>
+      <div class="ctabs" id="futperiods" style="margin-bottom:8px">
+        <button data-p="5m">5 хв</button><button data-p="15m">15 хв</button>
+      </div>
       <div class="prow"><label>Маржа на угоду ($)</label><input class="inp" id="futmargin" type="number" min="1" step="1"></div>
       <div class="prow"><label>Плече</label><input class="inp" id="futlev" type="number" min="1" max="125" step="1"></div>
       <div class="prow"><label>Початковий баланс ($)</label><input class="inp" id="futdeposit" type="number" min="1" step="10"></div>
@@ -5447,19 +5527,9 @@ header{padding-right:52px}
         <button data-c="BTC">BTC</button><button data-c="ETH">ETH</button><button data-c="SOL">SOL</button><button data-c="XRP">XRP</button><button data-c="DOGE">DOGE</button><button data-c="BNB">BNB</button><button data-c="HYPE">HYPE</button>
       </div>
       <button class="pbtn" id="futsave" style="width:100%;margin-top:8px">Зберегти налаштування</button>
-      <div style="font-size:.68rem;color:var(--muted);line-height:1.5;margin-top:8px">Паперова симуляція, не реальні ордери. Для 5/15 хв сигнал DOWN надходить із відповідної Polymarket-моделі; для 1 години/1 дня — з окремого прогнозу за свічками Binance. Ціна входу, поточна ціна та PnL використовують той самий live feed, що й 5/15 хв: Polymarket Chainlink, коли він підключений, і той самий резервний feed, якщо ні. Угода закривається наприкінці вибраного вікна. Ліквідація приблизна; комісії та funding не враховані.</div>
+      <div style="font-size:.68rem;color:var(--muted);line-height:1.5;margin-top:8px">Паперова симуляція, не реальні ордери. Для 5/15 хв сигнал DOWN надходить із відповідної Polymarket-моделі. Ціна входу, поточна ціна та PnL використовують той самий live feed, що й 5/15 хв (Chainlink). Угода закривається наприкінці вибраного вікна. Ліквідація приблизна; комісії та funding не враховані.</div>
     </div>
     <div class="panel"><div class="pt"><span>Відкриті та завершені угоди</span></div><div id="futtrades"></div></div>
-  </div>
-</div>
-<div class="sheet" id="vlong">
-  <h3>Прогнози · 1 година / 1 день</h3>
-  <div class="scroll">
-    <div class="ctabs" id="longtabs"><button data-ltf="1h" class="on">1 година</button><button data-ltf="1d">1 день</button></div>
-    <div id="longupdated" style="font-size:.7rem;color:var(--muted);margin:8px 0">Завантаження прогнозів…</div>
-    <div id="longtimer" style="font-size:.75rem;color:var(--muted);margin:4px 0 10px">До наступної свічки: —</div>
-    <div id="longcards"></div>
-    <div style="font-size:.68rem;color:var(--muted);line-height:1.5;margin-top:12px">Прогноз розраховується за закритими свічками Binance Spot: EMA, RSI та імпульс ціни. Це окрема модель для 1H/1D, не Polymarket-модель 5/15 хв. UP/DOWN — оцінка напрямку наступного періоду, WAIT означає недостатньо чіткий сигнал. Не є гарантією руху ціни.</div>
   </div>
 </div>
 <div class="sheet" id="vchart">
@@ -5467,7 +5537,7 @@ header{padding-right:52px}
   <div id="tvbox" style="flex:1;min-height:0;margin-bottom:8px;border-radius:12px;overflow:hidden;background:#0b0b0c"></div>
   <div style="font-size:.68rem;color:var(--muted);margin-bottom:8px">TradingView · Bitstamp, 5 хв. Це не Chainlink: ціна може відрізнятись на кілька bps від тієї, за якою рахується Polymarket.</div>
 </div>
-<nav class="bnav"><button id="nv1" class="on">📈<span>Сигнали</span></button><button id="nv6">⏱️<span>15 хв</span></button><button id="nv4">💰<span>Віртуал</span></button><button id="nv7">📉<span>Трейдинг</span></button><button id="nv8">🕒<span>1Г / 1Д</span></button><button id="nv5">📊<span>Графік</span></button></nav>
+<nav class="bnav"><button id="nv1" class="on">📈<span>Сигнали</span></button><button id="nv6">⏱️<span>15 хв</span></button><button id="nv4">💰<span>Віртуал</span></button><button id="nv7">📉<span>Трейдинг</span></button><button id="nv5">📊<span>Графік</span></button></nav>
 <script>
 const S=["BTC","ETH","SOL","XRP","DOGE","BNB","HYPE"];
 const dp=n=>({XRP:4,DOGE:6,BNB:4,HYPE:4})[n]||2;      // the same decimals the market page shows
@@ -5945,17 +6015,14 @@ for(const sx of ["","15"]){
     document.getElementById('vchart').classList.toggle('open',v==='chart');
     document.getElementById('v15').classList.toggle('open',v==='t15');
     document.getElementById('vfut').classList.toggle('open',v==='fut');
-    document.getElementById('vlong').classList.toggle('open',v==='long');
     document.getElementById('nv6').className=v==='t15'?'on':'';
     document.getElementById('nv1').className=v==='main'?'on':'';
     document.getElementById('nv4').className=v==='pap'?'on':'';
     document.getElementById('nv5').className=v==='chart'?'on':'';
     document.getElementById('nv7').className=v==='fut'?'on':'';
-    document.getElementById('nv8').className=v==='long'?'on':'';
     clearInterval(timer);clearInterval(ctimer);
     if(v==='pap'){loadP();timer=setInterval(loadP,4000)}
     else if(v==='fut'){loadFutures();timer=setInterval(loadFutures,2000)}
-    else if(v==='long'){loadLongForecasts();timer=setInterval(loadLongForecasts,30000)}
     else if(v==='chart'){loadChart()}
     else if(v==='t15'){refresh('15');loadCal('15');timer=setInterval(()=>refresh('15'),2000);ctimer=setInterval(()=>loadCal('15'),30000)}
     else window.scrollTo(0,0);
@@ -5964,14 +6031,14 @@ for(const sx of ["","15"]){
   document.getElementById('nv4').onclick=()=>show('pap');
   document.getElementById('nv5').onclick=()=>show('chart');
   document.getElementById('nv7').onclick=()=>show('fut');
-  document.getElementById('nv8').onclick=()=>show('long');
   document.getElementById('nv6').onclick=()=>show('t15');
   const FE=id=>document.getElementById(id);
-  let fcoins={}, fcfg=null, futDirty=false;
+  let fcoins={}, fcfg=null, fperiods=['5m'];
   async function loadFutures(){
     try{
       const d=await (await fetch('/api/futures')).json();
-      fcfg=d.config; if(!futDirty) fcoins=Object.assign({},fcfg.coins);
+      fcfg=d.config; fcoins=Object.assign({},fcfg.coins||{});
+      fperiods=Array.isArray(fcfg.periods)?fcfg.periods.slice():['5m'];
       FE('futbal').textContent=money(d.account.balance);
       FE('futeq').textContent=money(d.account.equity);
       FE('futpnl').textContent=(d.account.realized>=0?'+':'')+money(d.account.realized);
@@ -5979,57 +6046,38 @@ for(const sx of ["","15"]){
       FE('futstatus').textContent=fcfg.enabled?'авто увімкнено':'авто вимкнено';
       FE('futen').textContent=fcfg.enabled?'УВІМК':'ВИМК';
       FE('futen').className=fcfg.enabled?'pbtn on':'pbtn';
-      // Do not overwrite an input while the user is editing it (polling runs every 2 seconds).
-      if(!futDirty){
-        for(const [id,val] of [['futmargin',fcfg.margin],['futlev',fcfg.leverage],['futdeposit',fcfg.initial_balance]]) FE(id).value=val;
-        document.querySelectorAll('#futcoins button').forEach(b=>b.classList.toggle('on',!!fcoins[b.dataset.c]));
-        document.querySelectorAll('#futtfs button').forEach(b=>b.classList.toggle('on',(fcfg.timeframes||['15m']).includes(b.dataset.ftf)));
-      }
+      FE('futmargin').value=fcfg.margin; FE('futlev').value=fcfg.leverage;
+      FE('futdeposit').value=fcfg.initial_balance;
+      document.querySelectorAll('#futcoins button').forEach(b=>b.classList.toggle('on',!!fcoins[b.dataset.c]));
+      document.querySelectorAll('#futperiods button').forEach(b=>b.classList.toggle('on',fperiods.indexOf(b.dataset.p)>=0));
+      const perLabel={ '5m':'5m', '15m':'15m' };
       FE('futtrades').innerHTML=d.trades.length?d.trades.map(t=>{
         const open=t.status==='open', pnl=open?(t.unrealized_pnl||0):(t.pnl||0);
         const color=pnl>=0?'var(--up)':'var(--down)';
+        const per=perLabel[t.period]||t.period||'?';
         return `<div style="padding:9px 0;border-bottom:1px solid var(--border);font-size:.8rem">
-          <div style="display:flex;justify-content:space-between"><b>${esc(t.coin)} SHORT · ${t.timeframe||'15m'} · ${t.leverage}x</b><b style="color:${color}">${pnl>=0?'+':''}${money(pnl)}</b></div>
+          <div style="display:flex;justify-content:space-between"><b>${esc(t.coin)} SHORT · ${per} · ${t.leverage}x</b><b style="color:${color}">${pnl>=0?'+':''}${money(pnl)}</b></div>
           <div style="color:var(--muted);margin-top:3px">Вхід ${f(t.entry,dp(t.coin))} · ${open?'Зараз '+f(t.mark,dp(t.coin)):'Вихід '+f(t.exit,dp(t.coin))} · маржа ${money(t.margin)} · лікв. ${f(t.liq_price,dp(t.coin))} · ${open?'ВІДКРИТО':t.status.toUpperCase()}</div>
         </div>`;
-      }).join(''):'<div style="color:var(--muted);font-size:.8rem">Поки немає угод. SHORT відкриється за DOWN-сигналом вибраного періоду.</div>';
+      }).join(''):'<div style="color:var(--muted);font-size:.8rem">Поки немає угод. SHORT автоматично відкриється, коли вибраний період видасть сигнал DOWN.</div>';
     }catch(e){}
   }
   async function saveFutures(){
-    const timeframes=Array.from(document.querySelectorAll('#futtfs button.on')).map(b=>b.dataset.ftf);
-    const body={enabled:fcfg.enabled,coins:fcoins,timeframes,margin:parseFloat(FE('futmargin').value),
-      leverage:parseFloat(FE('futlev').value),balance:parseFloat(FE('futdeposit').value)};
-    if(!timeframes.length){alert('Вибери хоча б один період угоди.');return;}
-    if(!Number.isFinite(body.margin)||body.margin<1||!Number.isFinite(body.leverage)||body.leverage<1||!Number.isFinite(body.balance)||body.balance<1){alert('Перевір маржу, плече та початковий баланс.');return;}
-    const r=await fetch('/api/futures/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    if(!r.ok){alert('Не вдалося зберегти налаштування.');return;}
-    const d=await r.json();
-    if(Math.abs((d.config.initial_balance||0)-body.balance)>0.001) alert('Початковий баланс можна змінити лише тоді, коли немає відкритих угод. Маржа, плече й періоди збережені.');
-    fcfg=d.config; futDirty=false; loadFutures();
+    const body={enabled:fcfg.enabled,coins:fcoins,periods:fperiods,margin:parseFloat(FE('futmargin').value)||30,
+      leverage:parseFloat(FE('futlev').value)||100,balance:parseFloat(FE('futdeposit').value)||30};
+    await fetch('/api/futures/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    loadFutures();
   }
   FE('futen').onclick=async()=>{if(!fcfg)return;fcfg.enabled=!fcfg.enabled;await saveFutures()};
-  FE('futcoins').onclick=e=>{const c=e.target.dataset&&e.target.dataset.c;if(c){futDirty=true;fcoins[c]=!fcoins[c];document.querySelectorAll('#futcoins button').forEach(b=>b.classList.toggle('on',!!fcoins[b.dataset.c]))}};
-  FE('futtfs').onclick=e=>{const b=e.target.closest('button[data-ftf]');if(b){futDirty=true;b.classList.toggle('on')}};
-  ['futmargin','futlev','futdeposit'].forEach(id=>FE(id).addEventListener('input',()=>{futDirty=true}));
+  FE('futcoins').onclick=e=>{const c=e.target.dataset&&e.target.dataset.c;if(c){fcoins[c]=!fcoins[c];document.querySelectorAll('#futcoins button').forEach(b=>b.classList.toggle('on',!!fcoins[b.dataset.c]))}};
+  FE('futperiods').onclick=e=>{
+    const p=e.target.dataset&&e.target.dataset.p;
+    if(!p)return;
+    const i=fperiods.indexOf(p);
+    if(i>=0){if(fperiods.length>1)fperiods.splice(i,1)}else fperiods.push(p);
+    document.querySelectorAll('#futperiods button').forEach(b=>b.classList.toggle('on',fperiods.indexOf(b.dataset.p)>=0));
+  };
   FE('futsave').onclick=saveFutures;
-  let longTf='1h';
-  function updateLongTimer(){const sec=longTf==='1h'?3600:86400;const left=sec-(Math.floor(Date.now()/1000)%sec);const hh=Math.floor(left/3600),mm=Math.floor((left%3600)/60),ss=left%60;document.getElementById('longtimer').textContent='До наступного оновлення свічки: '+(longTf==='1h'?(hh+'г '):'')+mm+'хв '+ss+'с';}
-  document.getElementById('longtabs').onclick=e=>{const b=e.target.closest('button[data-ltf]');if(!b)return;longTf=b.dataset.ltf;updateLongTimer();document.querySelectorAll('#longtabs button').forEach(x=>x.classList.toggle('on',x===b));loadLongForecasts()};
-  setInterval(updateLongTimer,1000);
-  async function loadLongForecasts(){
-    const box=document.getElementById('longcards');
-    try{
-      const d=await (await fetch('/api/long_forecasts')).json();
-      document.getElementById('longupdated').textContent='Оновлено: '+new Date(d.updated*1000).toLocaleTimeString()+' · напрямок: Binance Spot; ціна: live feed 5/15';
-      updateLongTimer();
-      const rows=d.forecasts[longTf]||{};
-      box.innerHTML=Object.entries(rows).map(([coin,x])=>{
-        const up=x.side==='UP',down=x.side==='DOWN',col=up?'var(--up)':(down?'var(--down)':'var(--muted)');
-        const label=up?'▲ UP':(down?'▼ DOWN':'— WAIT');
-        return `<div class="panel" style="margin:8px 0"><div style="display:flex;justify-content:space-between;align-items:center"><b>${esc(coin)}</b><b style="color:${col}">${label}</b></div><div style="display:flex;gap:14px;margin-top:8px;font-size:.78rem"><span>Впевненість <b>${x.confidence||0}%</b></span><span>Chainlink <b>${x.price==null?'—':fp(coin,x.price)}</b></span><span>RSI <b>${x.rsi==null?'—':x.rsi}</b></span></div><div style="font-size:.7rem;color:var(--muted);margin-top:6px">${esc(x.reason||'')}</div></div>`;
-      }).join('')||'<div style="color:var(--muted)">Немає даних</div>';
-    }catch(e){document.getElementById('longupdated').textContent='Не вдалося завантажити прогнози';}
-  }
   document.getElementById('ktabs').onclick=e=>{const s=e.target.dataset&&e.target.dataset.s;if(s){csym=s;loadChart()}};
 })();
 refresh();setInterval(refresh,2000);setInterval(tick,700);
@@ -6188,7 +6236,6 @@ async def verify_loop():
 async def on_startup():
     history_load()
     futures_load()
-    spawn(supervise("futures_long", futures_long_horizon_loop))
     if VERIFY_ON:
         spawn(supervise("verify", verify_loop))
     spawn(supervise("history_save", history_save_loop))
@@ -6357,169 +6404,37 @@ async def api_paper_reset(request):
     return JSONResponse(await _paper_payload(idx))
 
 
-# ====================== Independent 1H / 1D crypto forecasts ======================
-# These horizons use closed Binance spot candles, not Polymarket UP/DOWN markets.
-_LONG_FC_CACHE = {"at": 0.0, "data": None}
-_LONG_FC_LOCK = asyncio.Lock()
-
-def _ema(values, period):
-    if not values:
-        return 0.0
-    alpha = 2.0 / (period + 1.0)
-    out = values[0]
-    for value in values[1:]:
-        out = alpha * value + (1.0 - alpha) * out
-    return out
-
-def _rsi(values, period=14):
-    if len(values) <= period:
-        return 50.0
-    gains, losses = [], []
-    for a, b in zip(values[-period-1:-1], values[-period:]):
-        gains.append(max(0.0, b-a)); losses.append(max(0.0, a-b))
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
-    if avg_loss <= 1e-12:
-        return 100.0 if avg_gain > 0 else 50.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
-
-def _long_forecast_from_klines(symbol, interval, rows):
-    # Binance kline rows: [open_time, open, high, low, close, volume, close_time, ...]
-    candles = []
-    for row in rows:
-        try:
-            candles.append({"t": int(row[0]) // 1000, "o": float(row[1]), "h": float(row[2]),
-                            "l": float(row[3]), "c": float(row[4]), "v": float(row[5]),
-                            "close_t": int(row[6]) // 1000})
-        except (ValueError, TypeError, IndexError):
-            continue
-    if len(candles) < 30:
-        return {"symbol": symbol, "side": "WAIT", "confidence": 0, "reason": "Недостатньо свічок", "candles": len(candles)}
-    # Ignore the still-forming candle so the forecast is stable within a candle.
-    now = int(time.time())
-    closed = [c for c in candles if c["close_t"] < now]
-    if len(closed) < 30:
-        closed = candles[:-1]
-    closes = [c["c"] for c in closed]
-    last = closes[-1]
-    e9, e21, e50 = _ema(closes[-60:], 9), _ema(closes[-60:], 21), _ema(closes[-60:], 50)
-    rsi = _rsi(closes)
-    mom3 = (last / closes[-4] - 1.0) * 10000 if closes[-4] else 0.0
-    mom8 = (last / closes[-9] - 1.0) * 10000 if closes[-9] else 0.0
-    score = 0.0
-    score += 1.0 if e9 > e21 else -1.0
-    score += 0.8 if last > e50 else -0.8
-    score += 0.7 if mom3 > 0 else (-0.7 if mom3 < 0 else 0)
-    score += 0.8 if mom8 > 0 else (-0.8 if mom8 < 0 else 0)
-    score += 0.5 if 52 <= rsi <= 70 else (-0.5 if 30 <= rsi <= 48 else 0)
-    # Avoid blindly buying an already overbought / oversold move.
-    if rsi >= 78: score -= 0.7
-    if rsi <= 22: score += 0.7
-    side = "UP" if score >= 1.0 else ("DOWN" if score <= -1.0 else "WAIT")
-    confidence = min(86, round(50 + abs(score) * 8)) if side != "WAIT" else round(50 + abs(score) * 5)
-    reason = f"EMA9/21 {'↑' if e9 > e21 else '↓'} · RSI {rsi:.0f} · імпульс {mom3:+.1f} bps"
-    return {"symbol": symbol, "side": side, "confidence": confidence, "price": round(last, 8),
-            "rsi": round(rsi, 1), "momentum_bps": round(mom3, 2), "reason": reason,
-            "candle_time": closed[-1]["t"], "candles": len(closed)}
-
-async def api_long_forecasts(request):
-    now = time.time()
-    if _LONG_FC_CACHE["data"] is not None and now - _LONG_FC_CACHE["at"] < 25:
-        return JSONResponse(_LONG_FC_CACHE["data"])
-    async with _LONG_FC_LOCK:
-        now = time.time()
-        if _LONG_FC_CACHE["data"] is not None and now - _LONG_FC_CACHE["at"] < 25:
-            return JSONResponse(_LONG_FC_CACHE["data"])
-        async with httpx.AsyncClient(headers={"User-Agent": "Mozilla/5.0"}, timeout=8.0) as client:
-            async def get_one(symbol, interval):
-                try:
-                    r = await client.get("https://api.binance.com/api/v3/klines",
-                                         params={"symbol": symbol, "interval": interval, "limit": 100})
-                    r.raise_for_status()
-                    item = _long_forecast_from_klines(symbol.replace("USDT", ""), interval, r.json())
-                    # Binance candles are model features only; execution/mark uses Polymarket's Chainlink stream.
-                    live_px = live_chainlink.get(symbol)
-                    live_ts = live_chainlink_ts.get(symbol)
-                    if live_px and live_ts is not None and time.monotonic() - live_ts <= CL_FRESH_SEC:
-                        item["model_price"] = item.get("price")
-                        item["price"] = round(float(live_px), 8)
-                        if polybolt_healthy():
-                            item["price_source"] = "Polymarket Chainlink"
-                        elif pyth_diag.get("active"):
-                            item["price_source"] = "Pyth fallback (як у 5/15)"
-                        elif time.time() - float(ref_diag.get("fallback_last") or 0.0) < 15:
-                            item["price_source"] = "Coinbase fallback (як у 5/15)"
-                        else:
-                            item["price_source"] = "спільний live feed 5/15"
-                    else:
-                        item["price_source"] = "live feed недоступний"
-                        item["price"] = None
-                    return item
-                except Exception as e:
-                    logger.warning(f"long forecast {symbol}/{interval}: {e}")
-                    return {"symbol": symbol.replace("USDT", ""), "side": "WAIT", "confidence": 0,
-                            "reason": "Дані тимчасово недоступні"}
-            jobs = [get_one(sym, tf) for tf in ("1h", "1d") for sym in SYMBOLS]
-            results = await asyncio.gather(*jobs)
-        data = {"updated": int(time.time()), "source": "Binance spot candles", "forecasts": {"1h": {}, "1d": {}}}
-        for item in results:
-            # The same symbol appears once per timeframe; associate by task order below.
-            pass
-        idx = 0
-        for tf in ("1h", "1d"):
-            for sym in SYMBOLS:
-                item = results[idx]; idx += 1
-                data["forecasts"][tf][sym.replace("USDT", "")] = item
-        _LONG_FC_CACHE.update({"at": time.time(), "data": data})
-        return JSONResponse(data)
-
-async def futures_long_horizon_loop():
-    """Open 1h/1d paper SHORTs from DOWN forecasts; fills/marks always use Polymarket Chainlink."""
-    while True:
-        try:
-            p = futures_paper
-            wanted = [tf for tf in ("1h", "1d") if tf in p.get("timeframes", [])]
-            if p.get("enabled") and wanted:
-                response = await api_long_forecasts(None)
-                data = json.loads(response.body.decode("utf-8"))
-                now = int(time.time())
-                for tf_key in wanted:
-                    seconds = FUTURES_TF_SECONDS[tf_key]
-                    start = (now // seconds) * seconds
-                    rows = (data.get("forecasts") or {}).get(tf_key) or {}
-                    for coin, forecast in rows.items():
-                        if forecast.get("side") != "DOWN":
-                            continue
-                        sym = coin + "USDT"
-                        px = live_chainlink.get(sym)
-                        ts = live_chainlink_ts.get(sym)
-                        if px and ts is not None and time.monotonic() - ts <= CL_FRESH_SEC:
-                            futures_open_short(coin, float(px), start, tf_key)
-            futures_mark_and_settle()
-        except Exception as e:
-            logger.warning(f"futures long-horizon loop: {e!r}")
-        await asyncio.sleep(10)
-
-
 async def api_futures(request):
     return JSONResponse(futures_payload())
 
 async def api_futures_config(request):
-    try: b = await request.json()
-    except Exception: b = {}
+    try:
+        b = await request.json()
+    except Exception:
+        b = {}
     p = futures_paper
-    if "enabled" in b: p["enabled"] = bool(b["enabled"])
+    if "enabled" in b:
+        p["enabled"] = bool(b["enabled"])
     if isinstance(b.get("coins"), dict):
         for c in FUTURES_COINS:
-            if c in b["coins"]: p["coins"][c] = bool(b["coins"][c])
-    if isinstance(b.get("timeframes"), list):
-        selected = [str(x) for x in b["timeframes"] if str(x) in FUTURES_TF_SECONDS]
-        if selected: p["timeframes"] = list(dict.fromkeys(selected))
+            if c in b["coins"]:
+                p["coins"][c] = bool(b["coins"][c])
+    # periods: list of "5m" / "15m"
+    if "periods" in b:
+        raw = b["periods"]
+        if isinstance(raw, str):
+            raw = [raw]
+        if isinstance(raw, list):
+            cleaned = [x for x in raw if x in FUTURES_PERIODS]
+            if cleaned:
+                p["periods"] = cleaned
     try:
-        if "margin" in b: p["margin"] = round(max(1.0, min(1e7, float(b["margin"]))), 2)
-        if "leverage" in b: p["leverage"] = round(max(1.0, min(125.0, float(b["leverage"]))), 1)
-    except (TypeError, ValueError): pass
+        if "margin" in b:
+            p["margin"] = round(max(1.0, min(1e7, float(b["margin"]))), 2)
+        if "leverage" in b:
+            p["leverage"] = round(max(1.0, min(125.0, float(b["leverage"]))), 1)
+    except (TypeError, ValueError):
+        pass
     if "balance" in b:
         try:
             bal = round(max(1.0, min(1e9, float(b["balance"]))), 2)
@@ -6529,7 +6444,8 @@ async def api_futures_config(request):
                 p["trades"] = []
                 p["opened_windows"] = []
                 p["next_id"] = 1
-        except (TypeError, ValueError): pass
+        except (TypeError, ValueError):
+            pass
     futures_save()
     return JSONResponse(futures_payload())
 
@@ -6574,7 +6490,6 @@ app = Starlette(
         Route("/api/paper", api_paper),
         Route("/api/paper/config", api_paper_config, methods=["POST"]),
         Route("/api/paper/reset", api_paper_reset, methods=["POST"]),
-        Route("/api/long_forecasts", api_long_forecasts),
         Route("/api/futures", api_futures),
         Route("/api/futures/config", api_futures_config, methods=["POST"]),
         Route("/api/live", api_live),
