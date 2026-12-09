@@ -53,7 +53,7 @@ ENABLE_15M = os.getenv("ENABLE_15M", "true").strip().lower() == "true"
 CONFIRM_AT_15 = int(os.getenv("CONFIRM_AT_15", str(CONFIRM_AT * 3)))             # 125 s -> 375 s
 EARLY_FROM_15 = int(os.getenv("EARLY_FROM_15", str(EARLY_FROM * 3)))             # 40 s -> 120 s
 EARLY_MIN_SPAN_MIN_15 = int(os.getenv("EARLY_MIN_SPAN_MIN_15", "40"))            # minutes of recorded ticks needed
-BUILD_TAG = "2026-12-09-r24-futures-paper-multiperiod"
+BUILD_TAG = "2026-12-09-r25-futures-chainlink-close"
 HISTORY_KEEP = int(os.getenv("HISTORY_KEEP", "200"))                             # signals kept / shown in the history
 CALIB_CPS = (30, 60, 90, 120, 150, 180, 240)                                     # calibration checkpoints (5m window)
 CALIB_FILE = os.getenv("CALIB_FILE", "calib.json")
@@ -895,16 +895,44 @@ def futures_load():
             if isinstance(raw, str):
                 raw = [raw]
             futures_paper["periods"] = [p for p in raw if p in FUTURES_PERIODS] or ["5m"]
-            # migrate old trades that had hardcoded 900s closes_at but no period field
+            # migrate / repair open trades so they close on the intended window
+            now = time.time()
+            user_periods = set(futures_paper["periods"])
             for t in futures_paper.get("trades") or []:
-                if "period" not in t:
-                    # best-effort: if closes_at - window_start ≈ 300 → 5m, else 15m
-                    try:
-                        dur = int(t.get("closes_at", 0)) - int(t.get("window_start", 0))
-                    except Exception:
-                        dur = 900
-                    t["period"] = "5m" if 250 <= dur <= 350 else "15m"
-                    t["period_sec"] = FUTURES_PERIODS[t["period"]]
+                if t.get("status") != "open":
+                    # still fill missing fields on closed trades for display
+                    if "period" not in t:
+                        try:
+                            dur = int(t.get("closes_at", 0)) - int(t.get("window_start", 0))
+                        except Exception:
+                            dur = 900
+                        t["period"] = "5m" if 250 <= dur <= 350 else "15m"
+                        t["period_sec"] = FUTURES_PERIODS[t["period"]]
+                    continue
+                # open trade: decide period
+                if "period" not in t or t["period"] not in FUTURES_PERIODS:
+                    # Prefer user's currently enabled periods (especially 5m if only that is on)
+                    if "5m" in user_periods and "15m" not in user_periods:
+                        t["period"] = "5m"
+                    elif "15m" in user_periods and "5m" not in user_periods:
+                        t["period"] = "15m"
+                    else:
+                        try:
+                            dur = int(t.get("closes_at", 0)) - int(t.get("window_start", 0))
+                        except Exception:
+                            dur = 900
+                        t["period"] = "5m" if 250 <= dur <= 350 else "15m"
+                t["period_sec"] = FUTURES_PERIODS[t["period"]]
+                # ALWAYS recalculate closes_at from window_start + period_sec
+                # (old code hard-coded +900 even when UI said 5m)
+                ws = int(t.get("window_start") or t.get("opened_at") or now)
+                t["window_start"] = ws
+                t["closes_at"] = ws + t["period_sec"]
+                # safety: if already open longer than period + 2 min from opened_at, force close soon
+                opened_at = int(t.get("opened_at") or ws)
+                if now - opened_at > t["period_sec"] + 120:
+                    t["closes_at"] = int(now)  # close on next settle
+            futures_save()  # persist migration so next boot is clean
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -974,25 +1002,41 @@ def futures_mark_and_settle():
     for t in p["trades"]:
         if t["status"] != "open":
             continue
-        # ensure period_sec exists (migration)
-        if "period_sec" not in t:
-            t["period_sec"] = FUTURES_PERIODS.get(t.get("period", "15m"), 900)
-            if not t.get("closes_at"):
-                t["closes_at"] = int(t.get("window_start", now)) + t["period_sec"]
+        # ensure period / period_sec / closes_at are consistent
+        if t.get("period") not in FUTURES_PERIODS:
+            t["period"] = "5m" if "5m" in (p.get("periods") or ["5m"]) else "15m"
+        t["period_sec"] = FUTURES_PERIODS[t["period"]]
+        ws = int(t.get("window_start") or t.get("opened_at") or now)
+        # correct closes_at if it was left at the old hard-coded +900
+        expected_close = ws + t["period_sec"]
+        if abs(float(t.get("closes_at") or 0) - expected_close) > 30:
+            t["closes_at"] = expected_close
+            changed = True
+        # hard safety: never keep a position open longer than period + 3 min from opened_at
+        opened_at = int(t.get("opened_at") or ws)
+        stale_limit = opened_at + t["period_sec"] + 180
         px = live_chainlink.get(t["coin"] + "USDT")
         if px and px > 0:
             t["mark"] = float(px)
-        # always recompute unrealized from current mark (even if feed is briefly stale we keep last mark)
+        # always recompute unrealized from current mark (keep last mark if feed is briefly stale)
         mark = float(t.get("mark") or t["entry"])
         if mark <= 0:
             t["unrealized_pnl"] = 0.0
+            # still allow time-based close even without a mark
+            if now >= float(t["closes_at"]) or now >= stale_limit:
+                t["exit"] = float(t.get("entry") or 0)
+                t["pnl"] = 0.0
+                t["status"] = "flat"
+                t["closed_at"] = int(now)
+                p["balance"] = round(p["balance"] + t["margin"], 8)
+                changed = True
+                logger.info(f"FUTURES PAPER CLOSE {t['coin']} {t.get('period','?')} status=flat (no mark)")
             continue
         raw = (t["entry"] - mark) / t["entry"] * t["notional"]
         liq = float(t.get("liq_price") or (t["entry"] * (1.0 + 1.0 / t["leverage"])))
         liquidated = mark >= liq
         t["unrealized_pnl"] = round(-t["margin"] if liquidated else max(-t["margin"], raw), 4)
-        # time-based close: use closes_at (end of the signal window)
-        should_close = liquidated or now >= float(t["closes_at"])
+        should_close = liquidated or now >= float(t["closes_at"]) or now >= stale_limit
         if should_close:
             pnl = -t["margin"] if liquidated else max(-t["margin"], raw)
             t["exit"] = liq if liquidated else mark
@@ -1003,7 +1047,7 @@ def futures_mark_and_settle():
             changed = True
             logger.info(
                 f"FUTURES PAPER CLOSE {t['coin']} {t.get('period','?')} status={t['status']} "
-                f"pnl={t['pnl']} exit={t['exit']}"
+                f"pnl={t['pnl']} exit={t['exit']} reason={'liq' if liquidated else 'time'}"
             )
     if changed:
         futures_save()
@@ -5527,6 +5571,7 @@ header{padding-right:52px}
         <button data-c="BTC">BTC</button><button data-c="ETH">ETH</button><button data-c="SOL">SOL</button><button data-c="XRP">XRP</button><button data-c="DOGE">DOGE</button><button data-c="BNB">BNB</button><button data-c="HYPE">HYPE</button>
       </div>
       <button class="pbtn" id="futsave" style="width:100%;margin-top:8px">Зберегти налаштування</button>
+      <button class="pbtn" id="futclose" style="width:100%;margin-top:6px;background:#7f1d1d;border-color:#991b1b">Закрити всі відкриті угоди</button>
       <div style="font-size:.68rem;color:var(--muted);line-height:1.5;margin-top:8px">Паперова симуляція, не реальні ордери. Для 5/15 хв сигнал DOWN надходить із відповідної Polymarket-моделі. Ціна входу, поточна ціна та PnL використовують той самий live feed, що й 5/15 хв (Chainlink). Угода закривається наприкінці вибраного вікна. Ліквідація приблизна; комісії та funding не враховані.</div>
     </div>
     <div class="panel"><div class="pt"><span>Відкриті та завершені угоди</span></div><div id="futtrades"></div></div>
@@ -6078,6 +6123,11 @@ for(const sx of ["","15"]){
     document.querySelectorAll('#futperiods button').forEach(b=>b.classList.toggle('on',fperiods.indexOf(b.dataset.p)>=0));
   };
   FE('futsave').onclick=saveFutures;
+  FE('futclose').onclick=async()=>{
+    if(!confirm('Закрити всі відкриті ф\\'ючерсні угоди за поточною ціною Chainlink (той самий feed, що й 5 хв)?'))return;
+    await fetch('/api/futures/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({force_close:true})});
+    loadFutures();
+  };
   document.getElementById('ktabs').onclick=e=>{const s=e.target.dataset&&e.target.dataset.s;if(s){csym=s;loadChart()}};
 })();
 refresh();setInterval(refresh,2000);setInterval(tick,700);
@@ -6413,6 +6463,30 @@ async def api_futures_config(request):
     except Exception:
         b = {}
     p = futures_paper
+    # force close all open positions at current Chainlink mark (same feed as 5m signals)
+    if b.get("force_close"):
+        now = time.time()
+        for t in p["trades"]:
+            if t.get("status") != "open":
+                continue
+            # prefer live Chainlink (Polymarket RTDS) — same source as 5m/15m signals
+            cl = live_chainlink.get(str(t.get("coin", "")) + "USDT")
+            mark = float(cl) if cl and cl > 0 else float(t.get("mark") or t.get("entry") or 0)
+            if mark <= 0:
+                mark = float(t.get("entry") or 0)
+            raw = 0.0
+            if mark > 0 and t.get("entry"):
+                raw = (t["entry"] - mark) / t["entry"] * float(t.get("notional") or 0)
+            pnl = max(-float(t["margin"]), raw)
+            t["mark"] = mark
+            t["exit"] = mark
+            t["pnl"] = round(pnl, 4)
+            t["status"] = "win" if pnl > 0 else ("loss" if pnl < 0 else "flat")
+            t["closed_at"] = int(now)
+            p["balance"] = round(p["balance"] + float(t["margin"]) + pnl, 8)
+            logger.info(f"FUTURES PAPER FORCE CLOSE {t.get('coin')} exit={mark} pnl={t['pnl']} (Chainlink)")
+        futures_save()
+        return JSONResponse(futures_payload())
     if "enabled" in b:
         p["enabled"] = bool(b["enabled"])
     if isinstance(b.get("coins"), dict):
@@ -6438,7 +6512,10 @@ async def api_futures_config(request):
     if "balance" in b:
         try:
             bal = round(max(1.0, min(1e9, float(b["balance"]))), 2)
-            if bal != p["initial_balance"] and not any(t["status"] == "open" for t in p["trades"]):
+            # allow reset even with open trades if explicit reset flag
+            if bal != p["initial_balance"] and (
+                not any(t["status"] == "open" for t in p["trades"]) or b.get("reset")
+            ):
                 p["balance"] = bal
                 p["initial_balance"] = bal
                 p["trades"] = []
