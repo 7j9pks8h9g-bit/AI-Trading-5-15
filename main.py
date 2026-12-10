@@ -5375,6 +5375,18 @@ header{padding-right:52px}
 .sheet h3{margin:0 0 10px;font-size:1rem}
 .tfsw{display:flex;gap:6px;margin:0 0 10px;position:sticky;top:0;z-index:20;background:var(--bg);padding:2px 52px 6px 0}
 .tfsw button{flex:1;background:#1c1c1f;color:var(--muted);border:1px solid var(--border);border-radius:10px;padding:9px 0;font-size:.9rem;font-weight:700}
+.lrow{border-bottom:1px solid var(--border);padding:8px 0;font-size:.8rem;cursor:pointer}
+.lrow .l1{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.lrow .ld{display:none;margin-top:6px;color:var(--muted);font-size:.72rem;line-height:1.55}
+.lrow.open .ld{display:block}
+.ltab{width:100%;border-collapse:collapse;font-size:.76rem}
+.ltab th{color:var(--muted);font-weight:600;text-align:right;padding:3px 4px}
+.ltab td{text-align:right;padding:4px}
+.ltab th:first-child,.ltab td:first-child{text-align:left}
+.lcards{display:flex;gap:8px;margin-bottom:10px}
+.lcards div{flex:1;background:#1c1c1f;border:1px solid var(--border);border-radius:10px;padding:8px}
+.lcards small{display:block;color:var(--muted);font-size:.64rem}
+.lcards b{font-size:1rem}
 .tfsw button.on{color:var(--text);border-color:var(--accent);background:#232338}
 .sheet .scroll{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding-bottom:12px}
 .wrow{padding:9px 0;border-bottom:1px solid var(--border);font-size:.82rem}
@@ -5440,6 +5452,10 @@ header{padding-right:52px}
     <div class="panel"><div class="pt"><span>Віртуальні угоди</span></div><div id="plist"></div></div>
   </div>
 </div>
+<div class="sheet" id="vloss">
+  <div class="tfsw" id="tfswL"><button data-t="all" class="on">Усі</button><button data-t="5m">5 хв</button><button data-t="15m">15 хв</button></div>
+  <div class="scroll" id="lbody"><div style="color:var(--muted);font-size:.85rem">Завантаження…</div></div>
+</div>
 <div class="sheet" id="vchart">
   <div class="tfsw" id="tfswK"><button data-t="5m" class="on">5 хв</button><button data-t="15m">15 хв</button></div>
   <div class="scroll">
@@ -5453,7 +5469,7 @@ header{padding-right:52px}
     </div>
   </div>
 </div>
-<nav class="bnav"><button id="nv1" class="on">📈<span>Термінал</span></button><button id="nv4">💰<span>Віртуал</span></button><button id="nv5">📊<span>Графік</span></button></nav>
+<nav class="bnav"><button id="nv1" class="on">📈<span>Термінал</span></button><button id="nv7">📉<span>Програші</span></button><button id="nv4">💰<span>Віртуал</span></button><button id="nv5">📊<span>Графік</span></button></nav>
 <script>
 const S=["BTC","ETH","SOL","XRP","DOGE","BNB","HYPE"];
 const dp=n=>({XRP:4,DOGE:6,BNB:4,HYPE:4})[n]||2;      // the same decimals the market page shows
@@ -5909,7 +5925,41 @@ for(const sx of ["","15"]){
     if(d.w!==pw)return;
     fillCfg(d.config);drawWT(d.wallets);drawAcc(d);
   };
-  let lastT='main';
+  let lastT='main',ltf='all';
+  const lpct=(a,b)=>b?(a/b*100).toFixed(1)+'%':'—';
+  function ltable(title,arr){
+    if(!arr||!arr.length)return '';
+    let h="<div class='panel'><div class='pt'><span>"+title+"</span></div><table class='ltab'><tr><th></th><th>угод</th><th>програш</th><th>WR</th><th>сер. ціна</th><th>¢/акц.</th></tr>";
+    for(const r of arr)h+="<tr><td>"+escH(r.k)+"</td><td>"+r.n+"</td><td style='color:"+(r.loss?"var(--down)":"var(--muted)")+"'>"+r.loss+"</td><td>"+(r.wr==null?"—":r.wr+"%")+"</td><td>"+(r.avg_px==null?"—":r.avg_px+"¢")+"</td><td style='color:"+((r.pnl_c||0)>=0?"var(--up)":"var(--down)")+"'>"+(r.pnl_c==null?"—":(r.pnl_c>0?"+":"")+r.pnl_c)+"</td></tr>";
+    return h+"</table></div>";
+  }
+  function lrow(r){
+    const d=new Date(r.time),tm=isNaN(d)?'':d.toLocaleDateString([],{day:'2-digit',month:'2-digit'})+' '+d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+    const arrow=r.side==='UP'?"<span style='color:var(--up)'>▲</span>":"<span style='color:var(--down)'>▼</span>";
+    const px=r.px==null?'—':Math.round(r.px*100)+'¢';
+    const dec=dp(r.symbol);
+    const det=[
+      'режим: '+escH(r.mode||'—')+(r.jury?' · '+escH(r.jury):''),
+      'впевненість '+(r.conf!=null?Math.round(r.conf*100)+'%':'—')+' · відрив '+(r.lead!=null?r.lead+' bps':'—')+' · секунда вікна '+(r.sec!=null?r.sec:'—'),
+      'модель '+(r.model_p!=null?Math.round(r.model_p*100)+'%':'—')+' · історично '+(r.hist_wr!=null?r.hist_wr+'% (n='+r.hist_n+')':'—'),
+      'open '+fp(r.symbol,r.open)+' → ціна на вході '+fp(r.symbol,r.entry_price)+' → кінець '+fp(r.symbol,r.final),
+      'зсув за вікно: '+(r.move!=null?r.move:'—')+(r.pnl_c!=null?' · втрата '+r.pnl_c+'¢ на акцію':''),
+      (r.regime||r.session?'режим ринку: '+escH(r.regime||'—')+' · сесія '+escH(r.session||'—'):''),
+      (r.spread_c!=null?'спред '+r.spread_c+'¢':'')+(r.vf_imb!=null?' · об’єм за нас '+Math.round(r.vf_imb*100)+'%':'')+(r.touch!=null?' · шанс торкнутись open був '+Math.round(r.touch*100)+'%':''),
+      r.corrected?'⚠️ результат виправлено за офіційним Polymarket ('+escH(r.official)+')':(r.official?'підтверджено Polymarket: '+escH(r.official):'')
+    ].filter(Boolean).join('<br>');
+    return "<div class='lrow'><div class='l1'><span>"+escH(tm)+" · <b>"+escH((r.symbol||'')+'')+"</b> "+arrow+" "+escH(r.tf||'')+"</span><span><b>"+px+"</b> <span style='color:var(--down)'>"+(r.pnl_c!=null?r.pnl_c+'¢':'')+"</span></span></div><div class='ld'>"+det+"</div></div>";
+  }
+  async function loadLoss(){
+    document.querySelectorAll('#tfswL button').forEach(x=>{x.className=x.dataset.t===ltf?'on':''});
+    let d;try{d=await(await fetch('/api/losses?tf='+ltf)).json()}catch(e){return}
+    const box=document.getElementById('lbody');
+    if(!d||!d.n){box.innerHTML="<div style='color:var(--muted);font-size:.85rem'>Закритих сигналів ще немає</div>";return}
+    let h="<div class='lcards'><div><small>Програшів</small><b style='color:var(--down)'>"+d.losses_n+"</b><small>з "+d.n+" · WR "+d.wr+"%</small></div><div><small>Сер. ціна програшів</small><b>"+(d.avg_px_loss==null?'—':d.avg_px_loss+'¢')+"</b><small>виграшів "+(d.avg_px_win==null?'—':d.avg_px_win+'¢')+"</small></div><div><small>¢ на 1 акцію</small><b style='color:"+((d.won_c+d.lost_c)>=0?'var(--up)':'var(--down)')+"'>"+(d.won_c+d.lost_c>0?'+':'')+(d.won_c+d.lost_c)+"</b><small>виграші +"+d.won_c+" / програші "+d.lost_c+"</small></div></div>";
+    h+=ltable('За ціною входу',d.by_price)+ltable('За монетою',d.by_coin)+ltable('За режимом сигналу',d.by_mode)+ltable('За моментом вікна',d.by_when)+ltable('За стороною',d.by_side);
+    h+="<div class='panel'><div class='pt'><span>Усі програші</span><span>"+d.rows.length+(d.losses_n>d.rows.length?' останніх':'')+"</span></div>"+d.rows.map(lrow).join('')+"</div><div style='height:20px'></div>";
+    box.innerHTML=h;
+  }
   async function loadChart(){
     const V=VS["K"];
     document.querySelectorAll('#tfswK button').forEach(x=>{x.className=x.dataset.t===V.tf?'on':''});
@@ -5919,6 +5969,8 @@ for(const sx of ["","15"]){
   function show(v){
     document.getElementById('vpap').classList.toggle('open',v==='pap');
     document.getElementById('vchart').classList.toggle('open',v==='chart');
+    document.getElementById('vloss').classList.toggle('open',v==='loss');
+    document.getElementById('nv7').className=v==='loss'?'on':'';
     document.getElementById('v15').classList.toggle('open',v==='t15');
     if(v==='main'||v==='t15')lastT=v;
     document.getElementById('nv1').className=(v==='main'||v==='t15')?'on':'';
@@ -5927,11 +5979,15 @@ for(const sx of ["","15"]){
     clearInterval(timer);clearInterval(ctimer);
     if(v==='pap'){loadP();timer=setInterval(loadP,4000)}
     else if(v==='chart'){loadChart();ctimer=setInterval(loadChart,2000)}
+    else if(v==='loss'){loadLoss();ctimer=setInterval(loadLoss,20000)}
     else if(v==='t15'){refresh('15');loadCal('15');timer=setInterval(()=>refresh('15'),2000);ctimer=setInterval(()=>loadCal('15'),30000)}
     else window.scrollTo(0,0);
   }
   document.getElementById('nv1').onclick=()=>show(lastT);
   document.getElementById('nv4').onclick=()=>show('pap');
+  document.getElementById('nv7').onclick=()=>show('loss');
+  document.getElementById('lbody').onclick=e=>{const r=e.target.closest&&e.target.closest('.lrow');if(r)r.classList.toggle('open')};
+  document.getElementById('tfswL').onclick=e=>{const t=e.target.dataset&&e.target.dataset.t;if(t){ltf=t;loadLoss()}};
   document.getElementById('nv5').onclick=()=>show('chart');
   const swT=e=>{const t=e.target.dataset&&e.target.dataset.t;if(t)show(t)};
   document.getElementById('tfsw5').onclick=swT;
@@ -5986,6 +6042,81 @@ _PANELS = r"""<div class="top" id="top@@"></div>
 """
 HTML_PAGE = (HTML_PAGE.replace("<!--P5-->", _PANELS.replace("@@", "").replace("@T@", "5m"))
              .replace("<!--P15-->", _PANELS.replace("@@", "15").replace("@T@", "15m")))
+
+
+def loss_payload(tf_key: str = "all") -> dict:
+    """Every closed signal turned into a loss (newest first) plus where the losses concentrate: entry price, coin, mode, moment of the window."""
+    def pbucket(px):
+        if px is None:
+            return "без ціни"
+        c = px * 100
+        return "<60¢" if c < 60 else "60-70¢" if c < 70 else "70-80¢" if c < 80 else "80-85¢" if c < 85 else "85-90¢" if c < 90 else "90-95¢" if c < 95 else "95¢+"
+    groups = {k: {} for k in ("price", "coin", "mode", "when", "side")}
+    losses, n, w, lost_c, won_c = [], 0, 0, 0.0, 0.0
+    px_loss, px_win = [], []
+    for h in full_log:
+        res = h.get("result")
+        if res not in ("win", "loss") or (tf_key in ("5m", "15m") and h.get("tf") != tf_key):
+            continue
+        px = h.get("mkt_price") or h.get("gate_price")
+        try:
+            px = float(px) if px else None
+        except Exception:
+            px = None
+        y = 1 if res == "win" else 0
+        pnl_c = None if px is None else (y - px - fee_per_share(px)) * 100.0
+        T = 300 if h.get("tf") == "5m" else 900
+        fa = h.get("fired_at")
+        when = "?" if fa is None else f"{int(min(0.999, float(fa) / T) * 5) * 20}-{int(min(0.999, float(fa) / T) * 5) * 20 + 20}% вікна"
+        n += 1
+        w += y
+        if pnl_c is not None:
+            if y:
+                won_c += pnl_c
+                px_win.append(px)
+            else:
+                lost_c += pnl_c
+                px_loss.append(px)
+        for gk, gv in (("price", pbucket(px)), ("coin", h.get("symbol")), ("mode", h.get("mode")), ("when", when), ("side", h.get("side"))):
+            g = groups[gk].setdefault(str(gv), {"n": 0, "loss": 0, "px": [], "pnl": 0.0})
+            g["n"] += 1
+            g["loss"] += 1 - y
+            if px is not None:
+                g["px"].append(px)
+                g["pnl"] += pnl_c
+        if not y:
+            nt = h.get("nt") if isinstance(h.get("nt"), dict) else {}
+            losses.append({
+                "time": h.get("time"), "symbol": h.get("symbol"), "tf": h.get("tf"), "side": h.get("side"), "mode": h.get("mode"),
+                "px": px, "pnl_c": None if pnl_c is None else round(pnl_c, 1), "conf": h.get("confidence"), "lead": h.get("lead_bps"),
+                "sec": h.get("fired_at"), "model_p": h.get("model_p"), "hist_wr": h.get("hist_wr"), "hist_n": h.get("hist_n"),
+                "open": h.get("open"), "entry_price": h.get("price"), "final": h.get("final"), "move": h.get("move"),
+                "jury": h.get("reason"), "regime": nt.get("regime"), "session": nt.get("session"),
+                "corrected": bool(h.get("corrected")), "official": h.get("official"),
+                "spread_c": (nt.get("ob") or {}).get("spread_c"), "vf_imb": (h.get("feat") or {}).get("vf_imb"),
+                "touch": (h.get("feat") or {}).get("m_touch")})
+    def tab(g, order=None):
+        out = []
+        for k, v in g.items():
+            out.append({"k": k, "n": v["n"], "loss": v["loss"], "wr": round((v["n"] - v["loss"]) / v["n"] * 100, 1) if v["n"] else None,
+                        "avg_px": round(sum(v["px"]) / len(v["px"]) * 100, 1) if v["px"] else None,
+                        "pnl_c": round(v["pnl"] / len(v["px"]), 2) if v["px"] else None})
+        out.sort(key=(lambda r: order.index(r["k"]) if order and r["k"] in order else 99) if order else (lambda r: -r["loss"]))
+        return out
+    prices = ["<60¢", "60-70¢", "70-80¢", "80-85¢", "85-90¢", "90-95¢", "95¢+", "без ціни"]
+    losses.sort(key=lambda r: str(r["time"]), reverse=True)
+    return {"tf": tf_key, "n": n, "wins": w, "losses_n": n - w, "wr": round(w / n * 100, 1) if n else None,
+            "lost_c": round(lost_c, 0), "won_c": round(won_c, 0),
+            "avg_px_loss": round(sum(px_loss) / len(px_loss) * 100, 1) if px_loss else None,
+            "avg_px_win": round(sum(px_win) / len(px_win) * 100, 1) if px_win else None,
+            "by_price": tab(groups["price"], prices), "by_coin": tab(groups["coin"]), "by_mode": tab(groups["mode"]),
+            "by_when": tab(groups["when"], [f"{a}-{a + 20}% вікна" for a in (0, 20, 40, 60, 80)]), "by_side": tab(groups["side"]),
+            "rows": losses[:600]}
+
+
+async def api_losses(request):
+    tf = request.query_params.get("tf", "all")
+    return JSONResponse(loss_payload(tf if tf in ("5m", "15m") else "all"))
 
 
 async def api_smart(request):
@@ -6316,6 +6447,7 @@ app = Starlette(
         Route("/api/smart", api_smart),
         Route("/api/learn", api_learn),
         Route("/api/risk", api_risk),
+        Route("/api/losses", api_losses),
         Route("/health", health),
     ],
     lifespan=_lifespan,
